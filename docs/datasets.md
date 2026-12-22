@@ -36,6 +36,53 @@ and day-of-week features are approximate. See
 [benchmark.md](benchmark.md) for a worked example on the Jilin and
 Yantai files.
 
+## Optional hourly weather
+
+`join_hourly_weather(deliveries, weather)` is an offline adapter for two
+DataFrames. It uses `city` and `pickup_time` from the deliveries and appends
+two weather columns without changing the existing row order or index.
+The weather frame needs:
+
+| Column | Meaning |
+| --- | --- |
+| `city` | Nonblank city label, matching the delivery label exactly |
+| `hour` | Timestamp exactly on the hour, converted to UTC; naive times mean UTC |
+| `temperature_c` | Temperature in degrees Celsius |
+| `precipitation_mm` | Precipitation in millimetres |
+
+Pickup timestamps are converted to UTC and rounded down to the hour. Provide
+at most one weather row per city and UTC hour, including the calendar date.
+Missing matches leave both columns missing; the adapter does not drop deliveries
+or fill missing measurements with zero.
+
+```python
+import pandas as pd
+
+from delivery_time_quantiles.data import join_hourly_weather
+
+deliveries = pd.DataFrame({
+    "city": ["city_a"],
+    "pickup_time": ["2026-01-05T08:30:00Z"],
+})
+weather = pd.DataFrame({
+    "city": ["city_a"],
+    "hour": ["2026-01-05T08:00:00Z"],
+    "temperature_c": [12.0],
+    "precipitation_mm": [0.3],
+})
+enriched = join_hourly_weather(deliveries, weather)
+```
+
+For example, the [Open-Meteo Historical Weather API](https://open-meteo.com/en/docs/historical-weather-api)
+can provide hourly `time`, `temperature_2m` (°C) and `precipitation` (mm).
+Request GMT, assign your own city label for the selected coordinates, and map
+those fields to the table above. Follow [Open-Meteo's data licence and attribution instructions](https://open-meteo.com/en/licence)
+(CC BY 4.0); record the source and your transformations. The adapter does not
+fetch or bundle data. Retrospective observations or reanalysis may not have
+been available when a prediction was made. Do not treat them as live features
+without verifying their availability at the prediction timestamp. The default
+feature builder and model do not use the added columns automatically.
+
 ## Your own data
 
 Map your extract onto the toolkit schema (see README) and validate with

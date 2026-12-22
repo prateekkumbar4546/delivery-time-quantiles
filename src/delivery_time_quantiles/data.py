@@ -12,6 +12,7 @@ licences. Supported shapes:
   with pickup/delivery coordinates). Column names vary by release, so the
   mapping below covers the documented variants and raises a clear error
   otherwise.
+- Optional hourly weather data, joined by city and UTC pickup hour.
 """
 
 from __future__ import annotations
@@ -26,6 +27,56 @@ from .schema import require_valid
 
 def load_csv(path: str | Path, require_target: bool = False) -> pd.DataFrame:
     return require_valid(pd.read_csv(path), require_target=require_target)
+
+
+def join_hourly_weather(
+    deliveries: pd.DataFrame, weather: pd.DataFrame
+) -> pd.DataFrame:
+    """Append temperature and precipitation by exact city and UTC pickup hour.
+
+    The weather frame must contain one row per city and UTC hour, with
+    ``city``, ``hour``, ``temperature_c`` and ``precipitation_mm`` columns.
+    Naive timestamps are treated as UTC. Unmatched orders get missing values.
+    Neither input is modified; delivery order, index and existing columns stay
+    unchanged.
+    """
+    metrics = ["temperature_c", "precipitation_mm"]
+    for label, frame, required in (
+        ("deliveries", deliveries, ["city", "pickup_time"]),
+        ("weather", weather, ["city", "hour", *metrics]),
+    ):
+        missing = [name for name in required if name not in frame.columns]
+        if missing:
+            raise ValueError(f"{label} is missing required columns: {missing}")
+        if not frame.columns.is_unique:
+            raise ValueError(f"{label} column names must be unique")
+        if not all(
+            isinstance(value, str) and value.strip() for value in frame["city"]
+        ):
+            raise ValueError(f"{label} city must contain nonblank strings")
+    collisions = [name for name in metrics if name in deliveries.columns]
+    if collisions:
+        raise ValueError(f"deliveries already contains weather columns: {collisions}")
+
+    pickup = pd.to_datetime(
+        deliveries["pickup_time"], format="mixed", utc=True, errors="coerce"
+    )
+    if pickup.isna().any():
+        raise ValueError("deliveries pickup_time contains unparseable timestamps")
+    hours = pd.to_datetime(weather["hour"], format="mixed", utc=True, errors="coerce")
+    if hours.isna().any() or hours.ne(hours.dt.floor("h")).any():
+        raise ValueError("weather hour must contain valid timestamps exactly on a UTC hour")
+
+    weather_rows = weather[metrics].copy()
+    weather_rows.index = pd.MultiIndex.from_arrays([weather["city"], hours])
+    if not weather_rows.index.is_unique:
+        raise ValueError("weather contains duplicate city / UTC hour pairs")
+    delivery_keys = pd.MultiIndex.from_arrays([deliveries["city"], pickup.dt.floor("h")])
+    matched = weather_rows.reindex(delivery_keys)
+    out = deliveries.copy()
+    for name in metrics:
+        out[name] = matched[name].array
+    return out
 
 
 def from_amazon_lastmile(route_data: dict) -> pd.DataFrame:
