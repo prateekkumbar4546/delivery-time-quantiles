@@ -161,6 +161,20 @@ Full tables, cleaning rules, and reproduction commands:
 See [CONTRIBUTING.md](CONTRIBUTING.md). Public data only; synthetic
 results must be labelled synthetic.
 
+## Citation
+
+If you use this software, please cite it:
+
+```bibtex
+@software{deliverytimequantiles2026,
+  author = {Kumbar, Prateek Kumar},
+  title = {delivery-time-quantiles},
+  version = {0.2.0},
+  year = {2026},
+  url = {https://github.com/prateekkumbar4546/delivery-time-quantiles}
+}
+```
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
