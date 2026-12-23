@@ -48,7 +48,10 @@ def cmd_demo(args: argparse.Namespace) -> int:
 
 def cmd_train(args: argparse.Namespace) -> int:
     df = load_csv(args.csv, require_target=True)
-    model = QuantileDeliveryModel().fit(df)
+    model = QuantileDeliveryModel(
+        segment_column=args.segment_column,
+        min_segment_calibration=args.min_segment_calibration,
+    ).fit(df)
     with open(args.out, "wb") as fh:
         pickle.dump(model, fh)
     print(f"Trained on {len(df)} rows; model saved to {args.out}")
@@ -90,6 +93,17 @@ def main(argv: list[str] | None = None) -> int:
     train = sub.add_parser("train", help="train on a toolkit-schema CSV")
     train.add_argument("--csv", required=True)
     train.add_argument("--out", required=True)
+    train.add_argument(
+        "--segment-column", default=None,
+        help="calibrate the conformal adjustment per segment "
+             "(Mondrian), for example city; small or unseen "
+             "segments fall back to the global adjustment",
+    )
+    train.add_argument(
+        "--min-segment-calibration", type=int, default=100,
+        help="minimum calibration rows for a segment to get its "
+             "own adjustment (default 100)",
+    )
     train.set_defaults(func=cmd_train)
 
     predict = sub.add_parser("predict", help="predict quantiles for a CSV")

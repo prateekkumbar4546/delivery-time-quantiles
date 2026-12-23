@@ -1,3 +1,4 @@
+import copy
 import unittest
 
 import numpy as np
@@ -203,6 +204,128 @@ class TestModel(unittest.TestCase):
         self.assertGreater(metrics["mae_minutes"], 0)
         with self.assertRaises(ValueError):
             cross_city_split(self.df, "nowhere")
+
+
+class TestMondrianCalibration(unittest.TestCase):
+    """Per-segment conformal calibration under a city shift.
+
+    Synthetic data only. city_a outcomes are scaled up in both the
+    calibration and test slices, so its spread is far wider than
+    the other cities: a single pooled adjustment must undercover
+    city_a and overcover the rest, while per-city adjustments can
+    be right in each city at once. The global comparison uses the
+    same fitted quantile models with the segment adjustments
+    cleared, so the only difference is the calibration.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        df = generate_synthetic(n=6000, seed=42)
+        train, rest = time_split(df, test_fraction=0.5)
+        cls.cal = rest.iloc[:1500].copy()
+        cls.test = rest.iloc[1500:].copy()
+        for frame in (cls.cal, cls.test):
+            mask = frame["city"] == "city_a"
+            frame.loc[mask, "delivery_minutes"] *= 1.8
+        cls.model = QuantileDeliveryModel(
+            segment_column="city", max_iter=40
+        ).fit(train)
+        cls.model.calibrate_on(cls.cal)
+
+    def global_only(self):
+        model = copy.deepcopy(self.model)
+        model.segment_adjustments_ = {}
+        return model
+
+    def test_segment_adjustments_reflect_segment_spread(self):
+        summary = self.model.calibration_summary()
+        self.assertEqual(summary["segment_column"], "city")
+        self.assertEqual(
+            sum(
+                seg["calibration_rows"]
+                for seg in summary["segments"].values()
+            ),
+            len(self.cal),
+        )
+        for seg in summary["segments"].values():
+            self.assertFalse(seg["fallback"])
+        city_a = summary["segments"]["city_a"]["adjustment_minutes"]
+        others = [
+            summary["segments"][city]["adjustment_minutes"]
+            for city in ("city_b", "city_c")
+        ]
+        self.assertGreater(city_a, summary["global_adjustment_minutes"])
+        self.assertTrue(
+            all(
+                adj < summary["global_adjustment_minutes"]
+                for adj in others
+            )
+        )
+
+    def test_per_segment_coverage_closer_to_nominal_than_global(self):
+        mondrian = evaluate_by_segment(
+            self.test, self.model.predict(self.test), "city"
+        )
+        pooled = evaluate_by_segment(
+            self.test, self.global_only().predict(self.test), "city"
+        )
+        mondrian_gap = (mondrian["interval_coverage"] - 0.8).abs()
+        pooled_gap = (pooled["interval_coverage"] - 0.8).abs()
+        self.assertLess(mondrian_gap.mean(), pooled_gap.mean())
+        self.assertLess(mondrian_gap.loc["city_a"],
+                        pooled_gap.loc["city_a"])
+        # The shifted city is the one the pooled adjustment fails.
+        self.assertLess(pooled.loc["city_a", "interval_coverage"], 0.8)
+
+    def test_small_segment_falls_back_to_global(self):
+        model = copy.deepcopy(self.model)
+        small_cal = pd.concat(
+            [
+                self.cal[self.cal["city"] != "city_c"],
+                self.cal[self.cal["city"] == "city_c"].head(20),
+            ]
+        )
+        model.calibrate_on(small_cal)
+        summary = model.calibration_summary()
+        self.assertTrue(summary["segments"]["city_c"]["fallback"])
+        self.assertEqual(
+            summary["segments"]["city_c"]["calibration_rows"], 20
+        )
+        self.assertEqual(
+            summary["segments"]["city_c"]["adjustment_minutes"],
+            summary["global_adjustment_minutes"],
+        )
+        self.assertFalse(summary["segments"]["city_a"]["fallback"])
+
+    def test_unseen_and_missing_segments_fall_back(self):
+        rows = self.test.head(30).copy()
+        rows["city"] = ["city_new"] * 15 + [None] * 15
+        mondrian = self.model.predict(rows)
+        pooled = self.global_only().predict(rows)
+        pd.testing.assert_frame_equal(mondrian, pooled)
+
+    def test_missing_segment_column_raises(self):
+        with self.assertRaises(ValueError):
+            self.model.predict(self.test.drop(columns=["city"]))
+        with self.assertRaises(ValueError):
+            self.model.calibrate_on(self.cal.drop(columns=["city"]))
+
+    def test_bad_segment_arguments_raise(self):
+        with self.assertRaises(ValueError):
+            QuantileDeliveryModel(segment_column="")
+        with self.assertRaises(ValueError):
+            QuantileDeliveryModel(segment_column="city",
+                                  min_segment_calibration=5)
+        with self.assertRaises(ValueError):
+            QuantileDeliveryModel(segment_column="city",
+                                  min_segment_calibration=True)
+
+    def test_uncalibrated_model_has_no_segment_adjustments(self):
+        model = copy.deepcopy(self.model)
+        model.segment_adjustments_ = {}
+        model.segment_calibration_counts_ = {}
+        summary = model.calibration_summary()
+        self.assertEqual(summary["segments"], {})
 
 
 if __name__ == "__main__":

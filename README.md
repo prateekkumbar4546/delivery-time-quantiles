@@ -105,6 +105,21 @@ and LaDe style parcel CSVs live in `delivery_time_quantiles.data`; see
   interval on a held-out slice. `model.calibrate_on(local_df)` resets
   the adjustment on labelled local data without refitting, for a model
   arriving in a new city.
+- Mondrian calibration with `QuantileDeliveryModel(segment_column="city")`:
+  the conformal adjustment is computed per segment, so a volatile city
+  gets a wider interval and a steady city a narrower one instead of
+  both sharing a pooled adjustment that undercovers one and overcovers
+  the other. Segments with fewer than `min_segment_calibration`
+  calibration rows (default 100), unseen segments, and missing segment
+  values fall back to the global adjustment, and
+  `model.calibration_summary()` states per segment which adjustment it
+  actually gets and whether that is the fallback. `dtq train
+  --segment-column city` enables it from the CLI. Per-segment coverage
+  still only holds under that segment's calibration distribution. On
+  synthetic data with one city's outcomes scaled by 1.8 in calibration
+  and test (seed 42, not a real network), per-city coverage was
+  0.756 / 0.833 / 0.802 against the 0.80 nominal level, where the same
+  model with one pooled adjustment covered 0.422 / 0.988 / 0.984.
 - Dependencies: numpy, pandas, scikit-learn only.
 
 ## Evaluation
@@ -153,7 +168,6 @@ Full tables, cleaning rules, and reproduction commands:
 - Weather and traffic-speed feature adapters for public feeds.
 - Route-sequence features (stop position, remaining stops) for
   multi-stop routes.
-- Mondrian (per-segment) conformal calibration.
 - Benchmarks on the remaining LaDe cities and Amazon Last Mile routes.
 
 ## Contributing
@@ -169,7 +183,7 @@ If you use this software, please cite it:
 @software{deliverytimequantiles2026,
   author = {Kumbar, Prateek Kumar},
   title = {delivery-time-quantiles},
-  version = {0.2.0},
+  version = {0.3.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/delivery-time-quantiles}
 }

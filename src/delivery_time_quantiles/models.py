@@ -19,6 +19,21 @@ class QuantileDeliveryModel:
     level on data drawn from the same distribution. Quantile crossing is
     removed by sorting each prediction row. Set ``calibrate=False`` for
     the uncalibrated quantile-regression baseline.
+
+    With ``segment_column`` set (for example ``"city"``), calibration is
+    Mondrian: the conformal adjustment is computed per segment, so a
+    segment whose outcomes are more spread out than the pooled average
+    gets a wider interval and a steadier segment gets a narrower one,
+    instead of both sharing one adjustment that overcovers one and
+    undercovers the other. A segment with fewer than
+    ``min_segment_calibration`` calibration rows, a segment never seen
+    in calibration, and a missing segment value all fall back to the
+    global adjustment; a per-segment quantile from a handful of rows
+    is noise dressed as precision. Per-segment coverage is still only
+    guaranteed under the calibration distribution for that segment:
+    drift within a segment breaks it the same way it breaks the
+    global adjustment, which is what ``rolling_coverage`` and
+    ``calibrate_on`` are for.
     """
 
     def __init__(
@@ -27,10 +42,25 @@ class QuantileDeliveryModel:
         calibration_fraction: float = 0.2,
         random_state: int = 42,
         calibrate: bool = True,
+        segment_column: str | None = None,
+        min_segment_calibration: int = 100,
         **model_kwargs,
     ) -> None:
         if not 0 < calibration_fraction < 0.9:
             raise ValueError("calibration_fraction must be in (0, 0.9)")
+        if segment_column is not None and (
+            not isinstance(segment_column, str) or not segment_column
+        ):
+            raise ValueError("segment_column must be a column name")
+        if (
+            isinstance(min_segment_calibration, bool)
+            or not isinstance(min_segment_calibration, int)
+            or min_segment_calibration < 10
+        ):
+            raise ValueError(
+                "min_segment_calibration must be an int >= 10; "
+                "a conformal quantile from fewer rows is noise"
+            )
         self.quantiles = tuple(sorted(quantiles))
         self.calibration_fraction = calibration_fraction
         self.random_state = random_state
@@ -42,9 +72,16 @@ class QuantileDeliveryModel:
             "min_samples_leaf": 20,
             **model_kwargs,
         }
+        self.segment_column = segment_column
+        self.min_segment_calibration = min_segment_calibration
         self.features_ = FeatureBuilder()
         self.models_: dict[float, HistGradientBoostingRegressor] = {}
         self.conformal_adjustment_: float = 0.0
+        # Per-segment Mondrian adjustments and the calibration row
+        # counts behind them. Segments absent here use the global
+        # adjustment at predict time.
+        self.segment_adjustments_: dict[str, float] = {}
+        self.segment_calibration_counts_: dict[str, int] = {}
 
     def fit(self, df: pd.DataFrame) -> "QuantileDeliveryModel":
         df = require_valid(df, require_target=True)
@@ -68,6 +105,8 @@ class QuantileDeliveryModel:
             # Uncalibrated baseline: same quantile models, no conformal
             # adjustment. Useful for measuring what calibration buys.
             self.conformal_adjustment_ = 0.0
+            self.segment_adjustments_ = {}
+            self.segment_calibration_counts_ = {}
             return self
         self.calibrate_on(cal)
         return self
@@ -80,7 +119,10 @@ class QuantileDeliveryModel:
         is the local-recalibration step for a new city: keep the model
         trained elsewhere, collect a modest number of local outcomes,
         and reset the adjustment so coverage matches the nominal level
-        under the local distribution. It cannot repair a model whose
+        under the local distribution. With ``segment_column`` set,
+        the per-segment adjustments are recomputed from the same
+        rows, with the same small-segment fallback to the new
+        global adjustment. It cannot repair a model whose
         predictions rank or scale badly in the new city; that shows up
         as a much wider interval, which is the honest signal to
         retrain. Returns the new adjustment in minutes.
@@ -88,14 +130,66 @@ class QuantileDeliveryModel:
         if not self.models_:
             raise RuntimeError("model is not fitted")
         df = require_valid(df, require_target=True)
+        if self.segment_column is not None \
+                and self.segment_column not in df.columns:
+            raise ValueError(
+                f"segment_column {self.segment_column!r} is not "
+                "in the calibration data"
+            )
         raw = self._raw_predict(df)
         low, high = raw[:, 0], raw[:, -1]
         y = df[TARGET_COLUMN].to_numpy(dtype=float)
         scores = np.maximum(low - y, y - high)
-        nominal = self.quantiles[-1] - self.quantiles[0]
-        level = min(1.0, np.ceil((len(scores) + 1) * nominal) / len(scores))
-        self.conformal_adjustment_ = float(np.quantile(scores, level))
+        self.conformal_adjustment_ = self._adjustment_for(scores)
+        self.segment_adjustments_ = {}
+        self.segment_calibration_counts_ = {}
+        if self.segment_column is not None:
+            segments = df[self.segment_column]
+            for value in segments.dropna().unique():
+                mask = (segments == value).to_numpy()
+                count = int(mask.sum())
+                self.segment_calibration_counts_[str(value)] = count
+                if count >= self.min_segment_calibration:
+                    self.segment_adjustments_[str(value)] = (
+                        self._adjustment_for(scores[mask])
+                    )
         return self.conformal_adjustment_
+
+    def _adjustment_for(self, scores: np.ndarray) -> float:
+        """Split-conformal adjustment for one set of scores, with
+        the finite-sample level correction."""
+        nominal = self.quantiles[-1] - self.quantiles[0]
+        level = min(
+            1.0, np.ceil((len(scores) + 1) * nominal) / len(scores)
+        )
+        return float(np.quantile(scores, level))
+
+    def calibration_summary(self) -> dict:
+        """Global adjustment plus, per segment seen in calibration,
+        its row count, its own adjustment when it had enough rows,
+        and whether prediction falls back to the global value. The
+        fallback flag is the honest part: a segment listed with
+        ``fallback=True`` is not Mondrian-calibrated, whatever the
+        model was configured with."""
+        segments = {}
+        for value, count in sorted(
+            self.segment_calibration_counts_.items()
+        ):
+            own = self.segment_adjustments_.get(value)
+            segments[value] = {
+                "calibration_rows": count,
+                "adjustment_minutes": (
+                    own if own is not None
+                    else self.conformal_adjustment_
+                ),
+                "fallback": own is None,
+            }
+        return {
+            "segment_column": self.segment_column,
+            "global_adjustment_minutes": self.conformal_adjustment_,
+            "min_segment_calibration": self.min_segment_calibration,
+            "segments": segments,
+        }
 
     def _raw_predict(self, df: pd.DataFrame) -> np.ndarray:
         x = self.features_.transform(df)
@@ -104,13 +198,42 @@ class QuantileDeliveryModel:
         )
         return np.sort(np.clip(preds, 0.1, None), axis=1)
 
+    def _adjustments_for(self, df: pd.DataFrame) -> np.ndarray:
+        """Per-row conformal adjustment: the segment's own Mondrian
+        adjustment when the segment was calibrated with enough
+        rows, else the global adjustment. Unseen segments and
+        missing segment values fall back rather than failing,
+        because a new city at predict time is a normal event; a
+        missing segment column is a caller error and raises."""
+        if self.segment_column is None:
+            return np.full(len(df), self.conformal_adjustment_)
+        if self.segment_column not in df.columns:
+            raise ValueError(
+                f"segment_column {self.segment_column!r} is not "
+                "in the prediction data"
+            )
+        if not self.segment_adjustments_:
+            return np.full(len(df), self.conformal_adjustment_)
+        return np.array(
+            [
+                self.segment_adjustments_.get(
+                    str(value), self.conformal_adjustment_
+                )
+                if pd.notna(value)
+                else self.conformal_adjustment_
+                for value in df[self.segment_column]
+            ],
+            dtype=float,
+        )
+
     def predict(self, df: pd.DataFrame) -> pd.DataFrame:
         """Return a DataFrame with one ``pXX`` column per quantile."""
         if not self.models_:
             raise RuntimeError("model is not fitted")
         preds = self._raw_predict(df)
-        preds[:, 0] = np.clip(preds[:, 0] - self.conformal_adjustment_, 0.1, None)
-        preds[:, -1] = preds[:, -1] + self.conformal_adjustment_
+        adjustments = self._adjustments_for(df)
+        preds[:, 0] = np.clip(preds[:, 0] - adjustments, 0.1, None)
+        preds[:, -1] = preds[:, -1] + adjustments
         preds = np.sort(preds, axis=1)
         columns = [f"p{int(round(q * 100))}" for q in self.quantiles]
         return pd.DataFrame(preds, columns=columns, index=df.index)

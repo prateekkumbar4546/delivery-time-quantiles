@@ -1,3 +1,4 @@
+import pickle
 import subprocess
 import sys
 import tempfile
@@ -41,6 +42,33 @@ class TestCli(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("mae_minutes", result.stdout)
+
+    def test_train_with_segment_column_calibrates_per_city(self):
+        df = generate_synthetic(n=3000, seed=5)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            csv = tmp / "data.csv"
+            df.to_csv(csv, index=False)
+            model_path = tmp / "model.pkl"
+            result = self.run_cli(
+                "train", "--csv", str(csv), "--out", str(model_path),
+                "--segment-column", "city",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(model_path, "rb") as fh:
+                model = pickle.load(fh)
+            self.assertEqual(model.segment_column, "city")
+            self.assertEqual(
+                set(model.segment_adjustments_),
+                {"city_a", "city_b", "city_c"},
+            )
+            summary = model.calibration_summary()
+            self.assertTrue(
+                all(
+                    not seg["fallback"]
+                    for seg in summary["segments"].values()
+                )
+            )
 
 
 if __name__ == "__main__":
