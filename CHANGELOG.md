@@ -19,8 +19,11 @@
   through the CLI. Per-segment coverage still only holds under
   that segment's calibration distribution; drift within a segment
   needs `rolling_coverage` monitoring and recalibration, same as
-  the global adjustment.
-
+  the global adjustment. On synthetic data with one city's
+  outcomes scaled by 1.8 in calibration and test (seed 42),
+  per-city coverage was 0.756 / 0.833 / 0.802 against the 0.80
+  nominal level, where the same model with one pooled adjustment
+  covered 0.422 / 0.988 / 0.984; synthetic, not a real network.
 - Coverage drift monitoring: `rolling_coverage` groups labelled
   outcomes into chronological windows and reports empirical interval
   coverage with a Wilson score interval, below/above miss rates, and
