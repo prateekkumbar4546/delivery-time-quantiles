@@ -512,6 +512,144 @@ class TestMondrianCalibration(unittest.TestCase):
         self.assertEqual(summary["segments"], {})
 
 
+class TestAdaptiveConformal(unittest.TestCase):
+    """Online adaptation under drift after calibration.
+
+    Synthetic data only. The stream and holdout outcomes are shifted
+    after training, which is the network changing under a model
+    calibrated on the old distribution: the static adjustment must
+    undercover after a slowdown (or overcover at the old width when
+    the spread shrinks), and folding the stream outcomes in with
+    adapt_online must pull holdout coverage back toward nominal.
+    The holdout is never adapted on, so its coverage is out of
+    sample.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        df = generate_synthetic(n=7000, seed=42)
+        df = df.sort_values("pickup_time").reset_index(drop=True)
+        cls.train = df.iloc[:3500]
+        cls.stream = df.iloc[3500:5500]
+        cls.holdout = df.iloc[5500:]
+        cls.model = QuantileDeliveryModel(max_iter=60).fit(cls.train)
+
+    def _scaled(self, frame, scale):
+        return frame.assign(
+            delivery_minutes=frame["delivery_minutes"] * scale
+        )
+
+    def test_adaptation_repairs_slowdown_coverage(self):
+        stream = self._scaled(self.stream, 1.4)
+        holdout = self._scaled(self.holdout, 1.4)
+        static = evaluate(holdout, self.model.predict(holdout))
+        model = copy.deepcopy(self.model)
+        model.adapt_online(stream)
+        adapted = evaluate(holdout, model.predict(holdout))
+        self.assertLess(static["interval_coverage"], 0.65)
+        self.assertGreater(
+            adapted["interval_coverage"],
+            static["interval_coverage"] + 0.15,
+        )
+        self.assertLess(
+            abs(adapted["interval_coverage"] - 0.80),
+            abs(static["interval_coverage"] - 0.80),
+        )
+        self.assertGreater(
+            adapted["mean_interval_width_minutes"],
+            static["mean_interval_width_minutes"],
+        )
+
+    def test_no_drift_adaptation_keeps_coverage_and_width(self):
+        static = evaluate(self.holdout, self.model.predict(self.holdout))
+        model = copy.deepcopy(self.model)
+        model.adapt_online(self.stream)
+        adapted = evaluate(self.holdout, model.predict(self.holdout))
+        self.assertGreater(adapted["interval_coverage"], 0.70)
+        self.assertLess(adapted["interval_coverage"], 0.90)
+        self.assertLess(
+            adapted["mean_interval_width_minutes"],
+            static["mean_interval_width_minutes"] * 1.15,
+        )
+
+    def test_spread_shrink_narrows_the_interval(self):
+        # Outcomes bunch up around the typical delivery time: the
+        # static interval overcovers at the old width, and
+        # adaptation should narrow it back toward nominal. (A pure
+        # location shift the other way, every delivery faster by a
+        # fixed share, misses below the interval instead and needs
+        # a wider adjustment, same as a slowdown.)
+        centre = self.train["delivery_minutes"].median()
+
+        def shrink(frame):
+            return frame.assign(
+                delivery_minutes=centre
+                + 0.5 * (frame["delivery_minutes"] - centre)
+            )
+
+        stream = shrink(self.stream)
+        holdout = shrink(self.holdout)
+        static = evaluate(holdout, self.model.predict(holdout))
+        model = copy.deepcopy(self.model)
+        model.adapt_online(stream)
+        adapted = evaluate(holdout, model.predict(holdout))
+        self.assertGreater(static["interval_coverage"], 0.85)
+        self.assertLess(
+            adapted["mean_interval_width_minutes"],
+            static["mean_interval_width_minutes"],
+        )
+        self.assertLess(
+            abs(adapted["interval_coverage"] - 0.80),
+            abs(static["interval_coverage"] - 0.80),
+        )
+
+    def test_summary_state_and_calibrate_on_resets_it(self):
+        model = copy.deepcopy(self.model)
+        model.adapt_online(self._scaled(self.stream, 1.4))
+        summary = model.calibration_summary()
+        self.assertEqual(summary["adaptive_updates"], len(self.stream))
+        self.assertLess(summary["adaptive_alpha"], 0.20)
+        self.assertLessEqual(summary["calibration_scores_buffered"], 2000)
+        model.calibrate_on(self.train.iloc[-500:])
+        summary = model.calibration_summary()
+        self.assertEqual(summary["adaptive_updates"], 0)
+        self.assertAlmostEqual(summary["adaptive_alpha"], 0.20)
+
+    def test_row_order_does_not_change_adaptation(self):
+        # Rows are processed in pickup_time order, so a shuffled
+        # batch adapts to the same adjustment as the sorted batch.
+        stream = self._scaled(self.stream, 1.4)
+        shuffled = stream.sample(frac=1.0, random_state=7)
+        first = copy.deepcopy(self.model)
+        second = copy.deepcopy(self.model)
+        self.assertAlmostEqual(
+            first.adapt_online(stream), second.adapt_online(shuffled)
+        )
+
+    def test_buffer_size_caps_the_score_buffer(self):
+        model = copy.deepcopy(self.model)
+        model.adapt_online(self.stream.iloc[:500], buffer_size=100)
+        summary = model.calibration_summary()
+        self.assertEqual(summary["calibration_scores_buffered"], 100)
+
+    def test_adapt_online_rejects_bad_arguments_and_states(self):
+        model = copy.deepcopy(self.model)
+        for bad_step in (0, -0.01, 0.5, float("nan"), True):
+            with self.assertRaises(ValueError):
+                model.adapt_online(self.stream, step_size=bad_step)
+        for bad_buffer in (10, True, 100.5):
+            with self.assertRaises(ValueError):
+                model.adapt_online(self.stream, buffer_size=bad_buffer)
+        segmented = copy.deepcopy(self.model)
+        segmented.segment_column = "city"
+        with self.assertRaisesRegex(ValueError, "segment_column"):
+            segmented.adapt_online(self.stream)
+        uncalibrated = copy.deepcopy(self.model)
+        uncalibrated.calibration_scores_ = []
+        with self.assertRaisesRegex(RuntimeError, "calibrate_on"):
+            uncalibrated.adapt_online(self.stream)
+
+
 class TestWeatherModel(unittest.TestCase):
     """Synthetic only: precipitation slows deliveries by construction."""
 

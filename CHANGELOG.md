@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.6.0
+
+- Adaptive conformal calibration for drift: split-conformal coverage
+  holds under the calibration distribution, so a network that slows
+  down after calibration undercovers until someone recalibrates on a
+  fresh batch. `model.adapt_online(labelled_df)` folds labelled
+  outcomes in as they arrive instead: rows are processed in
+  `pickup_time` order, each outcome is scored against the interval
+  currently promised, the miscoverage level moves by
+  `step_size * (target_alpha - miss)` (adaptive conformal
+  inference), and the adjustment is the conformal quantile of a
+  rolling buffer of the most recent `buffer_size` conformity scores
+  (default 2,000), seeded from the last `fit` or `calibrate_on`.
+  The interval widens after misses and narrows after hits; the
+  median forecast never moves. `step_size` defaults to 0.01 and is
+  capped at 0.1, since larger steps oscillate instead of tracking.
+  `calibration_summary()` now reports `adaptive_alpha`,
+  `adaptive_updates`, and `calibration_scores_buffered`, and
+  `calibrate_on` resets the adaptation. Global only: a model with
+  `segment_column` set raises rather than leaving per-segment
+  adjustments stale, and an uncalibrated model raises until
+  `calibrate_on` has run. No exact coverage guarantee under
+  arbitrary drift; a sustained `rolling_coverage` flag still means
+  investigate. Measured on synthetic data
+  (benchmarks/adaptive_conformal.py, 4 seeds, train 4,000 rows,
+  2,500-row stream predicted in 100-row blocks before each block is
+  folded in, 2,500-row holdout, nominal 0.80): an abrupt 1.35x
+  slowdown dropped static stream coverage to 0.509 where adaptation
+  held 0.794, and holdout coverage was 0.515 static against 0.766
+  adapted, at a width cost of 17.0 to 30.1 minutes. With no drift,
+  stream coverage was 0.805 static and 0.799 adapted at
+  near-identical width (16.9 against 16.9 minutes). When the
+  outcome spread halved, static stream coverage rose to 0.865 and
+  adaptation brought it to 0.799, narrowing holdout width from 17.0
+  to 15.7 minutes at 0.816 holdout coverage against 0.862 static.
+  Slowdown stream coverage stayed between 0.777 and 0.794 for step
+  sizes from 0.002 to 0.05. Synthetic, not a real network.
+
 ## 0.5.0
 
 - Opt-in hourly weather features: `join_hourly_weather` appended

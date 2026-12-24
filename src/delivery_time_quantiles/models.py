@@ -54,6 +54,14 @@ class QuantileDeliveryModel:
     benchmarks/small_segment_calibration.py, at higher variance
     across calibration draws. ``calibration_summary`` reports the
     weight each segment actually got.
+
+    ``adapt_online`` is the drift counterpart of ``calibrate_on``:
+    instead of resetting the adjustment on a fresh labelled batch,
+    it updates the global adjustment one labelled outcome at a
+    time as outcomes arrive, so coverage tracks a distribution
+    that moves after calibration. It is global only; a model with
+    ``segment_column`` set raises rather than leaving the
+    per-segment adjustments stale.
     """
 
     def __init__(
@@ -117,6 +125,13 @@ class QuantileDeliveryModel:
         self.segment_adjustments_: dict[str, float] = {}
         self.segment_calibration_counts_: dict[str, int] = {}
         self.segment_shrinkage_weights_: dict[str, float] = {}
+        # State for adapt_online: the rolling buffer of recent
+        # conformity scores (oldest first), seeded by calibrate_on,
+        # the current adaptive miscoverage level, and how many
+        # labelled outcomes have been folded in since calibration.
+        self.calibration_scores_: list[float] = []
+        self.adaptive_alpha_: float | None = None
+        self.adaptive_updates_: int = 0
 
     def fit(self, df: pd.DataFrame) -> "QuantileDeliveryModel":
         df = require_valid(df, require_target=True)
@@ -143,6 +158,9 @@ class QuantileDeliveryModel:
             self.segment_adjustments_ = {}
             self.segment_calibration_counts_ = {}
             self.segment_shrinkage_weights_ = {}
+            self.calibration_scores_ = []
+            self.adaptive_alpha_ = None
+            self.adaptive_updates_ = 0
             return self
         self.calibrate_on(cal)
         return self
@@ -177,6 +195,17 @@ class QuantileDeliveryModel:
         y = df[TARGET_COLUMN].to_numpy(dtype=float)
         scores = np.maximum(low - y, y - high)
         self.conformal_adjustment_ = self._adjustment_for(scores)
+        # Seed the adapt_online buffer and reset its state: a fresh
+        # batch calibration supersedes whatever drift adaptation had
+        # accumulated. The buffer keeps the order rows were given
+        # and is capped at the most recent 10,000 scores so a large
+        # calibration batch does not bloat the fitted model;
+        # adapt_online trims it further to its buffer_size.
+        self.calibration_scores_ = [
+            float(score) for score in scores[-10_000:]
+        ]
+        self.adaptive_alpha_ = 1.0 - (self.quantiles[-1] - self.quantiles[0])
+        self.adaptive_updates_ = 0
         self.segment_adjustments_ = {}
         self.segment_calibration_counts_ = {}
         self.segment_shrinkage_weights_ = {}
@@ -203,6 +232,116 @@ class QuantileDeliveryModel:
                     self.segment_shrinkage_weights_[str(value)] = 1.0
         return self.conformal_adjustment_
 
+    def adapt_online(
+        self,
+        df: pd.DataFrame,
+        step_size: float = 0.01,
+        buffer_size: int = 2000,
+    ) -> float:
+        """Adapt the global adjustment to labelled outcomes as they arrive.
+
+        Split-conformal coverage holds under the calibration
+        distribution, so a network that slows down after calibration
+        undercovers until someone recalibrates. This is the online
+        alternative to waiting for a recalibration batch: rows are
+        processed in ``pickup_time`` order, each outcome is first
+        scored against the interval the model would currently
+        promise, and the miscoverage level then moves by
+        ``step_size * (target_alpha - miss)`` (adaptive conformal
+        inference): a miss lowers the level, which widens the next
+        interval, and a hit raises it slightly, which narrows it.
+        The adjustment itself is the conformal quantile of a rolling
+        buffer of the most recent ``buffer_size`` conformity scores,
+        seeded from the last ``calibrate_on`` (or ``fit``) and
+        extended with every outcome folded in, so both the level
+        and the score distribution track the drift. Returns the new
+        adjustment in minutes; ``calibration_summary`` reports the
+        current level and update count.
+
+        ``step_size`` trades reaction speed against oscillation:
+        larger reacts within dozens of outcomes but makes the
+        promised width jump around, smaller is steadier and slower
+        to repair a real shift. The default 0.01 was measured in
+        benchmarks/adaptive_conformal.py. Adaptation changes only
+        the interval width, never the median forecast, and carries
+        no exact coverage guarantee under arbitrary drift; it
+        controls long-run miscoverage when the step size is small
+        relative to how fast the distribution moves. A sustained
+        ``rolling_coverage`` flag still means investigate, and
+        ``calibrate_on`` on recent data resets the adaptation.
+
+        Global only: with ``segment_column`` set this raises,
+        because adapting the global adjustment while per-segment
+        adjustments stayed stale would silently do nothing for
+        calibrated segments. An uncalibrated model
+        (``calibrate=False``) has no score buffer to adapt from and
+        raises until ``calibrate_on`` has run.
+        """
+        if not self.models_:
+            raise RuntimeError("model is not fitted")
+        if self.segment_column is not None:
+            raise ValueError(
+                "adapt_online adapts the global adjustment only and "
+                "does not support segment_column; use calibrate_on "
+                "to recalibrate per-segment adjustments"
+            )
+        if (
+            isinstance(step_size, bool)
+            or not isinstance(step_size, (int, float))
+            or not np.isfinite(step_size)
+            or not 0 < step_size <= 0.1
+        ):
+            raise ValueError(
+                "step_size must be in (0, 0.1]; larger steps make "
+                "the promised width oscillate instead of tracking"
+            )
+        if (
+            isinstance(buffer_size, bool)
+            or not isinstance(buffer_size, int)
+            or buffer_size < 50
+        ):
+            raise ValueError(
+                "buffer_size must be an int >= 50; a conformal "
+                "quantile from fewer scores is noise"
+            )
+        scores = list(getattr(self, "calibration_scores_", []))
+        if not scores:
+            raise RuntimeError(
+                "no calibration scores to adapt from; fit with "
+                "calibrate=True or call calibrate_on first"
+            )
+        df = require_valid(df, require_target=True)
+        df = df.sort_values("pickup_time", kind="stable")
+        raw = self._raw_predict(df)
+        low, high = raw[:, 0], raw[:, -1]
+        y = df[TARGET_COLUMN].to_numpy(dtype=float)
+        target_alpha = 1.0 - (self.quantiles[-1] - self.quantiles[0])
+        alpha = getattr(self, "adaptive_alpha_", None)
+        if alpha is None:
+            alpha = target_alpha
+        adjustment = self.conformal_adjustment_
+        for i in range(len(y)):
+            miss = not (
+                max(0.1, low[i] - adjustment) <= y[i] <= high[i] + adjustment
+            )
+            alpha = min(
+                0.999,
+                max(0.001, alpha + step_size * (target_alpha - miss)),
+            )
+            scores.append(float(max(low[i] - y[i], y[i] - high[i])))
+            if len(scores) > buffer_size:
+                del scores[: len(scores) - buffer_size]
+            adjustment = self._adjustment_at_alpha(
+                np.asarray(scores), alpha
+            )
+        self.calibration_scores_ = scores
+        self.adaptive_alpha_ = float(alpha)
+        self.adaptive_updates_ = (
+            getattr(self, "adaptive_updates_", 0) + len(y)
+        )
+        self.conformal_adjustment_ = adjustment
+        return adjustment
+
     def _adjustment_for(self, scores: np.ndarray) -> float:
         """Split-conformal adjustment for one set of scores, with
         the finite-sample level correction."""
@@ -211,6 +350,15 @@ class QuantileDeliveryModel:
             1.0, np.ceil((len(scores) + 1) * nominal) / len(scores)
         )
         return float(np.quantile(scores, level))
+
+    @staticmethod
+    def _adjustment_at_alpha(scores: np.ndarray, alpha: float) -> float:
+        """Conformal adjustment at miscoverage level ``alpha``: the
+        finite-sample corrected ``1 - alpha`` quantile of scores."""
+        level = min(
+            1.0, np.ceil((len(scores) + 1) * (1.0 - alpha)) / len(scores)
+        )
+        return float(np.quantile(scores, max(level, 0.0)))
 
     def calibration_summary(self) -> dict:
         """Global adjustment plus, per segment seen in calibration,
@@ -245,6 +393,16 @@ class QuantileDeliveryModel:
             "min_segment_calibration": self.min_segment_calibration,
             "segment_shrinkage": getattr(
                 self, "segment_shrinkage", 0.0
+            ),
+            # Online adaptation state: the current miscoverage
+            # level (the target until adapt_online moves it), how
+            # many labelled outcomes have been folded in since the
+            # last batch calibration, and the rolling score buffer
+            # behind the adjustment.
+            "adaptive_alpha": getattr(self, "adaptive_alpha_", None),
+            "adaptive_updates": getattr(self, "adaptive_updates_", 0),
+            "calibration_scores_buffered": len(
+                getattr(self, "calibration_scores_", [])
             ),
             "segments": segments,
         }

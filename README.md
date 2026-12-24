@@ -125,6 +125,35 @@ and LaDe style parcel CSVs live in `delivery_time_quantiles.data`; see
   interval on a held-out slice. `model.calibrate_on(local_df)` resets
   the adjustment on labelled local data without refitting, for a model
   arriving in a new city.
+- Adaptive conformal calibration for drift after calibration:
+  `model.adapt_online(labelled_df)` folds labelled outcomes in as they
+  arrive (rows are processed in `pickup_time` order), moving the
+  miscoverage level down after a miss and up after a hit and taking
+  the adjustment from a rolling buffer of recent conformity scores,
+  so the promised interval widens when outcomes start missing it
+  and narrows when they bunch up inside it, instead of waiting for
+  a recalibration batch. It changes only the interval width, never the median, and
+  carries no exact coverage guarantee under arbitrary drift.
+  `step_size` (default 0.01) trades reaction speed against width
+  oscillation, and `calibration_summary()` reports the current level
+  and update count. Global only: a model with `segment_column` set
+  raises rather than leaving per-segment adjustments stale, and
+  `calibrate_on` resets the adaptation. In the synthetic harness in
+  benchmarks/adaptive_conformal.py (4 seeds, train 4,000 rows, then a
+  2,500-row stream predicted in 100-row blocks before each block is
+  folded in, then a 2,500-row holdout, nominal 0.80), an abrupt 1.35x
+  slowdown dropped static stream coverage to 0.509 where adaptation
+  held 0.794, and holdout coverage was 0.515 static against 0.766
+  adapted, at a width cost of 17.0 to 30.1 minutes, which is the
+  honest price of covering a slower network with an unchanged
+  median. With no drift, stream coverage was 0.805 static and 0.799
+  adapted at near-identical width. When the outcome spread halved,
+  static coverage rose to 0.865 on the stream and adaptation brought
+  it to 0.799 while narrowing holdout width from 17.0 to 15.7
+  minutes. Stream coverage in the slowdown stayed between 0.777 and
+  0.794 for step sizes from 0.002 to 0.05, so the default is a
+  middle setting, not a tuned optimum. Synthetic, not a real
+  network.
 - Mondrian calibration with `QuantileDeliveryModel(segment_column="city")`:
   the conformal adjustment is computed per segment, so a volatile city
   gets a wider interval and a steady city a narrower one instead of
@@ -191,7 +220,8 @@ and LaDe style parcel CSVs live in `delivery_time_quantiles.data`; see
   (default 100) report `insufficient_data` instead of a flag, so small
   samples do not raise drift alarms. Outcomes above the interval are
   deliveries slower than promised; a sustained flag is the prompt to
-  recalibrate on recent local data with `model.calibrate_on`.
+  recalibrate on recent local data with `model.calibrate_on`, or to
+  fold outcomes in continuously with `model.adapt_online`.
 - `time_split`, train on the past, test on the future.
 - `cross_city_split`, train on other cities, test on a city the model
   has never seen.
@@ -233,7 +263,7 @@ If you use this software, please cite it:
 @software{deliverytimequantiles2026,
   author = {Kumbar, Prateek Kumar},
   title = {delivery-time-quantiles},
-  version = {0.5.0},
+  version = {0.6.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/delivery-time-quantiles}
 }
