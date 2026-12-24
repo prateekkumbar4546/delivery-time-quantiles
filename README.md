@@ -1,4 +1,4 @@
-# delivery-time-quantiles
+# delivery-time-quantiles: calibrated last-mile delivery time forecasts
 
 Calibrated quantile forecasts for last-mile delivery time. Instead of a
 single "estimated 32 minutes" promise, predict a distribution, p10 / p50 /
