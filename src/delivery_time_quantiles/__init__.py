@@ -7,10 +7,12 @@ from .benchmark import (
     summarise,
 )
 from .evaluate import (
+    conditional_coverage_report,
     coverage,
     coverage_width_curve,
     evaluate,
     evaluate_by_segment,
+    interval_score,
     pinball_loss,
     rolling_coverage,
     segment_coverage_report,
@@ -20,17 +22,19 @@ from .models import QuantileDeliveryModel
 from .schema import validate
 from .synthetic import generate_synthetic
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 __all__ = [
     "FeatureBuilder",
     "constant_quantile_predictions",
     "QuantileDeliveryModel",
+    "conditional_coverage_report",
     "coverage",
     "coverage_width_curve",
     "evaluate",
     "evaluate_by_segment",
     "generate_synthetic",
     "haversine_km",
+    "interval_score",
     "pinball_loss",
     "rolling_coverage",
     "segment_coverage_report",

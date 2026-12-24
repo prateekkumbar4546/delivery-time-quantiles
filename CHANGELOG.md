@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.7.0
+
+- Conditional coverage diagnostics and interval score: conformal
+  calibration promises marginal coverage, so an interval too wide
+  for easy deliveries and too narrow for hard ones can hit the
+  nominal level overall while the hard rows absorb the misses, and
+  every marginal metric reads fine. `conditional_coverage_report`
+  splits labelled rows into equal-count bins by predicted interval
+  width (`by="width"`) or predicted median (`by="median"`), easiest
+  bin first, and reports per bin the conditioning range, row count,
+  empirical coverage, a Wilson score interval, below/above miss
+  rates, mean width, mean interval score, and a status flag with
+  the same rules as `segment_coverage_report` (flagged only when
+  the Wilson interval excludes the nominal level,
+  `insufficient_data` under `min_bin` rows, default 100).
+  Conditional coverage has no exact finite-sample guarantee for
+  conformal intervals, so a flagged bin shows where the interval
+  is misshaped rather than proving a calibration bug.
+  `dtq evaluate --conditional-by width` prints the report.
+- `interval_score` is the Winkler score, mean width plus 2/alpha
+  per minute of miss, the proper scoring rule for ranking
+  intervals that claim the same coverage; `evaluate` now reports
+  it as `interval_score_minutes`. Measured on synthetic data
+  (benchmarks/conditional_coverage.py, 4 seeds, 4,000 train /
+  1,000 calibration / 3,000 test chronological rows, nominal
+  0.80): a constant-width interval (median plus or minus one
+  conformal half-width) calibrated on the same slice as the model
+  interval covered 0.823 overall at 16.5 minutes mean width against
+  the model interval at 0.805 and 16.9 minutes, but by
+  predicted-width bin it covered 0.970 / 0.932 / 0.852 / 0.766 /
+  0.592 from easiest to hardest fifth (spread 0.377), where the
+  model interval covered 0.776 / 0.825 / 0.799 / 0.805 / 0.818
+  (spread 0.066). Interval score was 26.429 constant against
+  24.074 model, so the score penalises the misshape that marginal
+  coverage and mean width both hide. Synthetic, not a real
+  network.
+
 ## 0.6.0
 
 - Adaptive conformal calibration for drift: split-conformal coverage

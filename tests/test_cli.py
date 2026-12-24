@@ -38,10 +38,13 @@ class TestCli(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("p50", out.read_text().splitlines()[0])
             result = self.run_cli(
-                "evaluate", "--model", str(model), "--csv", str(csv)
+                "evaluate", "--model", str(model), "--csv", str(csv),
+                "--conditional-by", "width",
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("mae_minutes", result.stdout)
+            self.assertIn("interval_score_minutes", result.stdout)
+            self.assertIn("Coverage by predicted width bin", result.stdout)
 
     def test_train_with_segment_column_calibrates_per_city(self):
         df = generate_synthetic(n=3000, seed=5)

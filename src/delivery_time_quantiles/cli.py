@@ -11,6 +11,7 @@ import pandas as pd
 
 from .data import load_csv
 from .evaluate import (
+    conditional_coverage_report,
     cross_city_split,
     evaluate,
     evaluate_by_segment,
@@ -89,6 +90,15 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
             df, predictions, args.segment_column
         )
         print(report.round(3).to_string())
+    if args.conditional_by:
+        print(
+            f"Coverage by predicted {args.conditional_by} bin "
+            "(easiest first):"
+        )
+        report = conditional_coverage_report(
+            df, predictions, by=args.conditional_by
+        )
+        print(report.round(3).to_string())
     return 0
 
 
@@ -137,6 +147,12 @@ def main(argv: list[str] | None = None) -> int:
     evaluate_cmd = sub.add_parser("evaluate", help="evaluate a model on a CSV")
     evaluate_cmd.add_argument("--model", required=True)
     evaluate_cmd.add_argument("--csv", required=True)
+    evaluate_cmd.add_argument(
+        "--conditional-by", choices=["width", "median"], default=None,
+        help="also print coverage conditional on predicted "
+             "interval width or predicted median, in equal-count "
+             "bins, easiest first",
+    )
     evaluate_cmd.add_argument(
         "--segment-column", default=None,
         help="also print per-segment coverage with a Wilson "

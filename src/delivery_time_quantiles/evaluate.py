@@ -27,6 +27,43 @@ def coverage(y_true, lower, upper) -> float:
     return float(np.mean(inside))
 
 
+def interval_score(y_true, lower, upper, nominal_coverage: float = 0.8) -> float:
+    """Mean Winkler interval score; lower is better.
+
+    Coverage and width pull in opposite directions, so comparing two
+    intervals on either alone rewards cheating the other: a huge
+    interval always covers, a tiny one is always sharp. The interval
+    score is the proper scoring rule that prices both at once. Each
+    row pays its interval width, plus a penalty of ``2 / alpha``
+    per minute the outcome lands outside the interval, where
+    ``alpha = 1 - nominal_coverage``. At the 0.80 level a minute of
+    miss costs 10 minutes of width, so widening an interval only
+    pays when it prevents misses often enough. The expected score
+    is minimised by the true central interval at the nominal level,
+    which makes it the right single number for ranking intervals
+    that claim the same coverage.
+    """
+    if not 0.0 < nominal_coverage < 1.0:
+        raise ValueError("nominal_coverage must be in (0, 1)")
+    y = np.asarray(y_true, dtype=float)
+    lower = np.asarray(lower, dtype=float)
+    upper = np.asarray(upper, dtype=float)
+    if y.size == 0:
+        raise ValueError("y_true must not be empty")
+    if lower.shape != y.shape or upper.shape != y.shape:
+        raise ValueError("interval bounds must match y_true in shape")
+    if not (np.isfinite(y).all() and np.isfinite(lower).all()
+            and np.isfinite(upper).all()):
+        raise ValueError("target and interval bounds must be finite numbers")
+    if np.any(lower > upper):
+        raise ValueError("interval lower bound exceeds upper bound")
+    alpha = 1.0 - nominal_coverage
+    penalty = (2.0 / alpha) * (
+        np.maximum(lower - y, 0.0) + np.maximum(y - upper, 0.0)
+    )
+    return float(np.mean((upper - lower) + penalty))
+
+
 def coverage_width_curve(y_true, intervals) -> pd.DataFrame:
     """Coverage and mean width for intervals at several nominal levels.
 
@@ -355,6 +392,150 @@ def segment_coverage_report(
     return report.set_index(segment)
 
 
+def conditional_coverage_report(
+    df: pd.DataFrame,
+    predictions: pd.DataFrame,
+    by: str = "width",
+    bins: int = 5,
+    nominal_coverage: float | None = None,
+    min_bin: int = 100,
+    confidence: float = 0.95,
+) -> pd.DataFrame:
+    """Coverage conditional on predicted difficulty, easiest bin first.
+
+    Split-conformal calibration promises marginal coverage: the
+    interval contains the truth at the nominal rate on average. It
+    promises nothing conditional on the delivery. An interval that
+    is too wide for easy deliveries and too narrow for hard ones can
+    hit 0.80 overall while covering 0.97 of the easy rows and 0.59
+    of the hard ones, and every marginal metric in ``evaluate``
+    reads fine. This report splits labelled rows into ``bins``
+    equal-count groups by a predicted quantity and reports coverage
+    per group, so that failure mode is visible before the hard
+    deliveries, the ones customers remember, absorb all the misses.
+
+    ``by="width"`` groups by predicted interval width, the model's
+    own difficulty estimate. ``by="median"`` groups by the predicted
+    median (the ``p50`` column, or the middle column), which checks
+    whether long deliveries are promised as honestly as short ones.
+    Bins are equal-count by rank, so tied values can straddle a bin
+    boundary; ``bin_min_minutes`` and ``bin_max_minutes`` state the
+    conditioning range each bin actually covers. Each bin also
+    reports the Wilson score interval, below/above miss rates, mean
+    width, and the mean interval score, and ``status`` follows
+    ``segment_coverage_report``: flagged only when the Wilson
+    interval excludes the nominal level, ``insufficient_data``
+    under ``min_bin`` rows. ``nominal_coverage`` defaults to the
+    level implied by the outer prediction columns.
+
+    Conditional coverage has no exact finite-sample guarantee for
+    conformal intervals, so a flagged bin is evidence about where
+    the interval is misshaped, not a calibration bug by itself:
+    per-segment calibration, a better spread model, or accepting
+    the tradeoff are the usual responses. Predictions are matched
+    to ``df`` by index when the indexes agree, and positionally
+    otherwise.
+    """
+    if by not in ("width", "median"):
+        raise ValueError(f"by must be 'width' or 'median', got {by!r}")
+    for name, value in (("bins", bins), ("min_bin", min_bin)):
+        if isinstance(value, bool) or int(value) != value or value < 1:
+            raise ValueError(f"{name} must be a positive integer")
+    if bins < 2:
+        raise ValueError("bins must be at least 2")
+    if not 0.0 < confidence < 1.0:
+        raise ValueError("confidence must be in (0, 1)")
+    if len(df) == 0:
+        raise ValueError("df must not be empty")
+    if bins > len(df):
+        raise ValueError("bins must not exceed the number of rows")
+    if len(predictions) != len(df):
+        raise ValueError("predictions must have one row per df row")
+    if TARGET_COLUMN not in df.columns:
+        raise ValueError(f"df must contain a {TARGET_COLUMN} column")
+    columns = list(predictions.columns)
+    if len(columns) < 2:
+        raise ValueError("predictions must contain at least two columns")
+    nominal_coverage = _resolve_nominal(nominal_coverage, columns)
+
+    if predictions.index.equals(df.index) or (
+        predictions.index.is_unique
+        and df.index.is_unique
+        and set(predictions.index) == set(df.index)
+    ):
+        predictions = predictions.loc[df.index]
+    y = pd.to_numeric(df[TARGET_COLUMN], errors="coerce").to_numpy(dtype=float)
+    lower = pd.to_numeric(predictions[columns[0]], errors="coerce").to_numpy(
+        dtype=float
+    )
+    upper = pd.to_numeric(predictions[columns[-1]], errors="coerce").to_numpy(
+        dtype=float
+    )
+    if by == "width":
+        condition = upper - lower
+    else:
+        if "p50" in columns:
+            median_col = "p50"
+        elif len(columns) >= 3:
+            median_col = columns[len(columns) // 2]
+        else:
+            raise ValueError(
+                "by='median' needs a p50 column or at least three "
+                "prediction columns"
+            )
+        condition = pd.to_numeric(
+            predictions[median_col], errors="coerce"
+        ).to_numpy(dtype=float)
+    if not (np.isfinite(y).all() and np.isfinite(lower).all()
+            and np.isfinite(upper).all() and np.isfinite(condition).all()):
+        raise ValueError("target and predictions must be finite numbers")
+    if np.any(lower > upper):
+        raise ValueError("interval lower bound exceeds upper bound")
+
+    order = np.argsort(condition, kind="stable")
+    assignment = np.empty(len(y), dtype=int)
+    assignment[order] = (np.arange(len(y)) * bins) // len(y)
+
+    rows = []
+    for bin_index in range(bins):
+        mask = assignment == bin_index
+        n = int(mask.sum())
+        bin_y, bin_low, bin_high = y[mask], lower[mask], upper[mask]
+        inside = int(np.sum((bin_y >= bin_low) & (bin_y <= bin_high)))
+        observed = inside / n
+        ci_low, ci_high = _wilson_interval(inside, n, confidence)
+        if n < min_bin:
+            status = "insufficient_data"
+        elif ci_high < nominal_coverage:
+            status = "undercovering"
+        elif ci_low > nominal_coverage:
+            status = "overcovering"
+        else:
+            status = "consistent_with_nominal"
+        rows.append(
+            {
+                "bin": bin_index,
+                "condition": by,
+                "bin_min_minutes": float(condition[mask].min()),
+                "bin_max_minutes": float(condition[mask].max()),
+                "n": n,
+                "nominal_coverage": float(nominal_coverage),
+                "coverage": observed,
+                "coverage_gap": observed - nominal_coverage,
+                "coverage_ci_low": ci_low,
+                "coverage_ci_high": ci_high,
+                "below_interval_rate": float(np.mean(bin_y < bin_low)),
+                "above_interval_rate": float(np.mean(bin_y > bin_high)),
+                "mean_width_minutes": float(np.mean(bin_high - bin_low)),
+                "mean_interval_score_minutes": interval_score(
+                    bin_y, bin_low, bin_high, nominal_coverage
+                ),
+                "status": status,
+            }
+        )
+    return pd.DataFrame(rows).set_index("bin")
+
+
 def evaluate(df: pd.DataFrame, predictions: pd.DataFrame) -> dict:
     """Score predictions (p10/p50/p90 style columns) against the target."""
     y = df[TARGET_COLUMN].to_numpy(dtype=float)
@@ -377,6 +558,13 @@ def evaluate(df: pd.DataFrame, predictions: pd.DataFrame) -> dict:
         )
         result["mean_interval_width_minutes"] = float(
             np.mean(predictions[cols[-1]] - predictions[cols[0]])
+        )
+        nominal = (int(cols[-1][1:]) - int(cols[0][1:])) / 100
+        result["interval_score_minutes"] = interval_score(
+            y,
+            predictions[cols[0]].to_numpy(dtype=float),
+            predictions[cols[-1]].to_numpy(dtype=float),
+            nominal,
         )
     return result
 

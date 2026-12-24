@@ -42,6 +42,7 @@ Overall:
   pinball_p50: 2.806
   interval_coverage: 0.769
   mean_interval_width_minutes: 15.719
+  interval_score_minutes: 26.494
 Cross-city generalisation (held out city_c):
   mae_minutes: 5.559
   interval_coverage: 0.698
@@ -70,7 +71,7 @@ print(evaluate(test, predictions))
 dtq demo                                   # offline synthetic demo
 dtq train    --csv orders.csv --out model.pkl
 dtq predict  --model model.pkl --csv new_orders.csv --out predictions.csv
-dtq evaluate --model model.pkl --csv labelled.csv --segment-column city
+dtq evaluate --model model.pkl --csv labelled.csv --segment-column city --conditional-by width
 ```
 
 ## Input schema
@@ -197,6 +198,12 @@ and LaDe style parcel CSVs live in `delivery_time_quantiles.data`; see
   forecasts.
 - `coverage` and mean interval width, is the promise honest, and how
   sharp is it?
+- `interval_score`, the Winkler score: mean width plus a penalty of
+  2/alpha per minute of miss (10 minutes of width per minute missed
+  at the 0.80 level). It is the proper scoring rule for an interval,
+  so it ranks intervals claiming the same coverage without rewarding
+  one that is merely wider or merely sharper. `evaluate` reports it
+  as `interval_score_minutes`.
 - `coverage_width_curve`, empirical coverage and mean width for
   intervals at several nominal levels, for plotting the sharpness and
   coverage tradeoff.
@@ -222,6 +229,30 @@ and LaDe style parcel CSVs live in `delivery_time_quantiles.data`; see
   deliveries slower than promised; a sustained flag is the prompt to
   recalibrate on recent local data with `model.calibrate_on`, or to
   fold outcomes in continuously with `model.adapt_online`.
+- `conditional_coverage_report`, coverage conditional on predicted
+  difficulty: labelled rows split into equal-count bins by predicted
+  interval width (`by="width"`, the model's own difficulty estimate)
+  or predicted median (`by="median"`), each bin with coverage, a
+  Wilson score interval, below/above miss rates, mean width, mean
+  interval score, and a status flag, easiest bin first. Conformal
+  calibration promises marginal coverage only, so an interval too
+  wide for easy deliveries and too narrow for hard ones can hit the
+  nominal level overall while the hard rows absorb the misses; this
+  is the report that shows it. Bins under `min_bin` rows (default
+  100) report `insufficient_data`. `dtq evaluate --conditional-by
+  width` prints it. In the synthetic harness in
+  benchmarks/conditional_coverage.py (4 seeds, 4,000 train /
+  1,000 calibration / 3,000 test chronological rows, nominal 0.80),
+  a constant-width interval calibrated on the same slice as the
+  model interval covered 0.823 overall at 16.5 minutes mean width,
+  close to the model interval at 0.805 and 16.9 minutes, but by
+  predicted-width bin it covered 0.970 on the easiest fifth and
+  0.592 on the hardest, a spread of 0.377, where the model interval
+  stayed between 0.776 and 0.825 (spread 0.066). The interval score
+  prices that misshape in one number: 26.429 for the constant
+  interval against 24.074 for the model interval, even though the
+  constant interval was slightly narrower on average. Synthetic,
+  not a real network.
 - `time_split`, train on the past, test on the future.
 - `cross_city_split`, train on other cities, test on a city the model
   has never seen.
@@ -263,7 +294,7 @@ If you use this software, please cite it:
 @software{deliverytimequantiles2026,
   author = {Kumbar, Prateek Kumar},
   title = {delivery-time-quantiles},
-  version = {0.6.0},
+  version = {0.7.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/delivery-time-quantiles}
 }

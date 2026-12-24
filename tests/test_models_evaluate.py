@@ -6,11 +6,13 @@ import pandas as pd
 
 from delivery_time_quantiles import (
     QuantileDeliveryModel,
+    conditional_coverage_report,
     coverage,
     coverage_width_curve,
     evaluate,
     evaluate_by_segment,
     generate_synthetic,
+    interval_score,
     pinball_loss,
     rolling_coverage,
     segment_coverage_report,
@@ -273,6 +275,169 @@ class TestSegmentCoverageReport(unittest.TestCase):
         self.assertEqual(len(report), 5)
 
 
+class TestIntervalScore(unittest.TestCase):
+    def test_exact_score_and_miss_penalty(self):
+        # Width 20 for every row. The inside row pays 20; each miss
+        # is 10 minutes outside, and at nominal 0.80 a minute of
+        # miss costs 2 / 0.2 = 10 minutes of width, so each miss
+        # pays 20 + 100 = 120.
+        score = interval_score(
+            [30.0, 50.0, 10.0], [20.0] * 3, [40.0] * 3, 0.8
+        )
+        self.assertAlmostEqual(score, (20.0 + 120.0 + 120.0) / 3)
+        # Widening to cover the misses exactly pays the new width
+        # and nothing else, which beats paying the penalty here.
+        self.assertAlmostEqual(
+            interval_score([30.0, 50.0, 10.0], [10.0] * 3, [50.0] * 3, 0.8),
+            40.0,
+        )
+
+    def test_rejects_bad_inputs(self):
+        with self.assertRaises(ValueError):
+            interval_score([1.0], [0.0], [2.0], 1.0)
+        with self.assertRaises(ValueError):
+            interval_score([], [], [], 0.8)
+        with self.assertRaises(ValueError):
+            interval_score([1.0, 2.0], [0.0], [2.0, 3.0], 0.8)
+        with self.assertRaises(ValueError):
+            interval_score([1.0], [2.0], [0.0], 0.8)
+        with self.assertRaises(ValueError):
+            interval_score([float("nan")], [0.0], [2.0], 0.8)
+
+
+class TestConditionalCoverageReport(unittest.TestCase):
+    def _frame(self):
+        # 1,000 rows in five width groups of 200. Marginal coverage
+        # is exactly 0.80, but the narrowest group covers everything
+        # and the widest covers under half: the conditional failure a
+        # marginal metric cannot see.
+        widths = np.repeat([10.0, 15.0, 20.0, 25.0, 30.0], 200)
+        outcomes = np.concatenate(
+            [
+                [30.0] * 200,                    # bin 0: 1.00
+                [30.0] * 170 + [60.0] * 30,      # bin 1: 0.85
+                [30.0] * 170 + [60.0] * 30,      # bin 2: 0.85
+                [30.0] * 170 + [60.0] * 30,      # bin 3: 0.85
+                [30.0] * 90 + [60.0] * 110,      # bin 4: 0.45
+            ]
+        )
+        df = pd.DataFrame({"delivery_minutes": outcomes})
+        predictions = pd.DataFrame(
+            {
+                "p10": 30.0 - widths / 2,
+                "p50": 30.0,
+                "p90": 30.0 + widths / 2,
+            },
+            index=df.index,
+        )
+        return df, predictions
+
+    def test_flags_conditional_failure_at_nominal_marginal(self):
+        df, predictions = self._frame()
+        self.assertAlmostEqual(
+            coverage(
+                df["delivery_minutes"], predictions["p10"], predictions["p90"]
+            ),
+            0.8,
+        )
+        report = conditional_coverage_report(df, predictions)
+        self.assertEqual(list(report.index), [0, 1, 2, 3, 4])
+        self.assertTrue((report["n"] == 200).all())
+        self.assertTrue((report["condition"] == "width").all())
+        self.assertEqual(
+            list(report["bin_min_minutes"]), [10.0, 15.0, 20.0, 25.0, 30.0]
+        )
+        self.assertEqual(
+            list(report["status"]),
+            [
+                "overcovering",
+                "consistent_with_nominal",
+                "consistent_with_nominal",
+                "consistent_with_nominal",
+                "undercovering",
+            ],
+        )
+        self.assertAlmostEqual(report.loc[4, "coverage"], 0.45)
+        self.assertAlmostEqual(report.loc[4, "above_interval_rate"], 0.55)
+        # The hard bin also carries the worst interval score, even
+        # though it was given the widest intervals.
+        self.assertEqual(
+            report["mean_interval_score_minutes"].idxmax(), 4
+        )
+        self.assertTrue(
+            (report["coverage_ci_low"] <= report["coverage"]).all()
+        )
+        self.assertTrue(
+            (report["coverage"] <= report["coverage_ci_high"]).all()
+        )
+
+    def test_by_median_and_index_matching(self):
+        # Predicted median rises across rows; the longest deliveries
+        # all land above their interval.
+        medians = np.linspace(15.0, 60.0, 500)
+        outcomes = medians.copy()
+        outcomes[-100:] += 30.0
+        df = pd.DataFrame({"delivery_minutes": outcomes})
+        predictions = pd.DataFrame(
+            {
+                "p10": medians - 5.0,
+                "p50": medians,
+                "p90": medians + 5.0,
+            },
+            index=df.index,
+        )
+        report = conditional_coverage_report(
+            df, predictions.iloc[::-1], by="median"
+        )
+        self.assertTrue((report["condition"] == "median").all())
+        self.assertLess(
+            report.loc[0, "bin_max_minutes"], report.loc[4, "bin_min_minutes"]
+        )
+        self.assertAlmostEqual(report.loc[0, "coverage"], 1.0)
+        self.assertAlmostEqual(report.loc[4, "coverage"], 0.0)
+        self.assertEqual(report.loc[4, "status"], "undercovering")
+
+    def test_small_bins_are_not_flagged(self):
+        df, predictions = self._frame()
+        report = conditional_coverage_report(
+            df.iloc[:100], predictions.iloc[:100], bins=5
+        )
+        self.assertTrue((report["n"] == 20).all())
+        self.assertTrue((report["status"] == "insufficient_data").all())
+
+    def test_rejects_bad_inputs(self):
+        df, predictions = self._frame()
+        with self.assertRaises(ValueError):
+            conditional_coverage_report(df, predictions, by="city")
+        with self.assertRaises(ValueError):
+            conditional_coverage_report(df, predictions, bins=1)
+        with self.assertRaises(ValueError):
+            conditional_coverage_report(df, predictions, bins=len(df) + 1)
+        with self.assertRaises(ValueError):
+            conditional_coverage_report(df, predictions, min_bin=0)
+        with self.assertRaises(ValueError):
+            conditional_coverage_report(df, predictions, confidence=1.5)
+        with self.assertRaises(ValueError):
+            conditional_coverage_report(df, predictions.iloc[:5])
+        crossed = predictions.copy()
+        crossed["p10"] = 99.0
+        with self.assertRaises(ValueError):
+            conditional_coverage_report(df, crossed)
+        unnamed = predictions.rename(
+            columns={"p10": "low", "p50": "mid", "p90": "high"}
+        )
+        with self.assertRaises(ValueError):
+            conditional_coverage_report(df, unnamed)
+        report = conditional_coverage_report(
+            df, unnamed, nominal_coverage=0.8
+        )
+        self.assertEqual(len(report), 5)
+        with self.assertRaises(ValueError):
+            conditional_coverage_report(
+                df, predictions[["p10", "p90"]], by="median"
+            )
+
+
 class TestModel(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -290,6 +455,15 @@ class TestModel(unittest.TestCase):
     def test_interval_coverage_near_nominal(self):
         metrics = evaluate(self.test, self.predictions)
         self.assertGreater(metrics["interval_coverage"], 0.70)
+        self.assertAlmostEqual(
+            metrics["interval_score_minutes"],
+            interval_score(
+                self.test["delivery_minutes"],
+                self.predictions["p10"],
+                self.predictions["p90"],
+                0.8,
+            ),
+        )
         self.assertLess(metrics["interval_coverage"], 0.92)
         # Median forecast should be much better than predicting the mean.
         naive_mae = np.mean(
