@@ -65,6 +65,23 @@ def coverage_width_curve(y_true, intervals) -> pd.DataFrame:
     return pd.DataFrame(rows).sort_values("nominal_coverage").reset_index(drop=True)
 
 
+def _resolve_nominal(nominal_coverage, columns) -> float:
+    """Nominal level, inferred from outer pXX columns when not given."""
+    if nominal_coverage is None:
+        try:
+            low_q = int(str(columns[0])[1:]) / 100
+            high_q = int(str(columns[-1])[1:]) / 100
+        except (IndexError, ValueError):
+            raise ValueError(
+                "cannot infer nominal coverage from prediction columns "
+                f"{columns}; pass nominal_coverage explicitly"
+            ) from None
+        nominal_coverage = high_q - low_q
+    if not 0.0 < nominal_coverage < 1.0:
+        raise ValueError("nominal_coverage must be in (0, 1)")
+    return float(nominal_coverage)
+
+
 def _wilson_interval(successes: int, n: int, confidence: float):
     """Wilson score interval for a binomial proportion."""
     z = NormalDist().inv_cdf((1.0 + confidence) / 2.0)
@@ -141,18 +158,7 @@ def rolling_coverage(
     columns = list(predictions.columns)
     if len(columns) < 2:
         raise ValueError("predictions must contain at least two columns")
-    if nominal_coverage is None:
-        try:
-            low_q = int(str(columns[0])[1:]) / 100
-            high_q = int(str(columns[-1])[1:]) / 100
-        except (IndexError, ValueError):
-            raise ValueError(
-                "cannot infer nominal coverage from prediction columns "
-                f"{columns}; pass nominal_coverage explicitly"
-            ) from None
-        nominal_coverage = high_q - low_q
-    if not 0.0 < nominal_coverage < 1.0:
-        raise ValueError("nominal_coverage must be in (0, 1)")
+    nominal_coverage = _resolve_nominal(nominal_coverage, columns)
 
     if predictions.index.equals(df.index) or (
         predictions.index.is_unique
@@ -222,6 +228,131 @@ def rolling_coverage(
         if stop == len(y):
             break
     return pd.DataFrame(rows)
+
+
+def segment_coverage_report(
+    df: pd.DataFrame,
+    predictions: pd.DataFrame,
+    segment: str,
+    nominal_coverage: float | None = None,
+    min_segment: int = 100,
+    confidence: float = 0.95,
+) -> pd.DataFrame:
+    """Per-segment interval coverage with uncertainty, worst gap first.
+
+    ``evaluate_by_segment`` reports a coverage point estimate per
+    segment, which cannot tell a real miss from sampling noise: 0.67
+    coverage on 30 rows and 0.76 on 2,000 rows look similar in a
+    table, but only the second is evidence the interval is wrong for
+    that segment. This report adds the missing pieces per segment:
+    row count, empirical coverage of the outer prediction interval, a
+    Wilson score interval for that coverage, the share of outcomes
+    below and above the interval, and mean width. Rows are sorted by
+    coverage gap ascending, so the most undercovering segment is
+    first. A missing segment value is reported as its own row rather
+    than dropped, because unlabelled rows still received predictions.
+
+    ``status`` follows ``rolling_coverage``: ``undercovering`` or
+    ``overcovering`` only when the Wilson interval excludes the
+    nominal level, otherwise ``consistent_with_nominal``; segments
+    with fewer than ``min_segment`` rows are ``insufficient_data``
+    and never flagged. ``nominal_coverage`` defaults to the level
+    implied by the outer prediction columns (``p10``/``p90`` gives
+    0.80); pass it explicitly for other column names.
+
+    With many segments, some Wilson intervals exclude the nominal
+    level by chance, so a flag is a prompt to check that segment's
+    calibration (``QuantileDeliveryModel.calibration_summary`` shows
+    whether it got its own adjustment or the global fallback) and
+    recalibrate, not proof on its own. Predictions are matched to
+    ``df`` by index when the indexes agree, and positionally
+    otherwise.
+    """
+    if isinstance(min_segment, bool) or int(min_segment) != min_segment \
+            or min_segment < 1:
+        raise ValueError("min_segment must be a positive integer")
+    if not 0.0 < confidence < 1.0:
+        raise ValueError("confidence must be in (0, 1)")
+    if len(df) == 0:
+        raise ValueError("df must not be empty")
+    if len(predictions) != len(df):
+        raise ValueError("predictions must have one row per df row")
+    if segment not in df.columns:
+        raise ValueError(f"segment column {segment!r} is not in df")
+    if TARGET_COLUMN not in df.columns:
+        raise ValueError(f"df must contain a {TARGET_COLUMN} column")
+    columns = list(predictions.columns)
+    if len(columns) < 2:
+        raise ValueError("predictions must contain at least two columns")
+    nominal_coverage = _resolve_nominal(nominal_coverage, columns)
+
+    if predictions.index.equals(df.index) or (
+        predictions.index.is_unique
+        and df.index.is_unique
+        and set(predictions.index) == set(df.index)
+    ):
+        predictions = predictions.loc[df.index]
+    y = pd.to_numeric(df[TARGET_COLUMN], errors="coerce").to_numpy(dtype=float)
+    lower = pd.to_numeric(predictions[columns[0]], errors="coerce").to_numpy(
+        dtype=float
+    )
+    upper = pd.to_numeric(predictions[columns[-1]], errors="coerce").to_numpy(
+        dtype=float
+    )
+    if not (np.isfinite(y).all() and np.isfinite(lower).all()
+            and np.isfinite(upper).all()):
+        raise ValueError("target and interval bounds must be finite numbers")
+    if np.any(lower > upper):
+        raise ValueError("interval lower bound exceeds upper bound")
+
+    frame = pd.DataFrame(
+        {
+            segment: df[segment].to_numpy(),
+            "y": y,
+            "lower": lower,
+            "upper": upper,
+        }
+    )
+    rows = []
+    for value, group in frame.groupby(segment, dropna=False, sort=False):
+        n = len(group)
+        inside = int(np.sum((group["y"] >= group["lower"])
+                              & (group["y"] <= group["upper"])))
+        observed = inside / n
+        ci_low, ci_high = _wilson_interval(inside, n, confidence)
+        if n < min_segment:
+            status = "insufficient_data"
+        elif ci_high < nominal_coverage:
+            status = "undercovering"
+        elif ci_low > nominal_coverage:
+            status = "overcovering"
+        else:
+            status = "consistent_with_nominal"
+        rows.append(
+            {
+                segment: value,
+                "n": n,
+                "nominal_coverage": nominal_coverage,
+                "coverage": observed,
+                "coverage_gap": observed - nominal_coverage,
+                "coverage_ci_low": ci_low,
+                "coverage_ci_high": ci_high,
+                "below_interval_rate": float(
+                    np.mean(group["y"] < group["lower"])
+                ),
+                "above_interval_rate": float(
+                    np.mean(group["y"] > group["upper"])
+                ),
+                "mean_width_minutes": float(
+                    np.mean(group["upper"] - group["lower"])
+                ),
+                "status": status,
+            }
+        )
+    report = pd.DataFrame(rows).sort_values(
+        "coverage_gap", kind="stable"
+    )
+    return report.set_index(segment)
 
 
 def evaluate(df: pd.DataFrame, predictions: pd.DataFrame) -> dict:

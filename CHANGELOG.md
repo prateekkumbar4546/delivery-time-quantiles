@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.4.0
+
+- Segment coverage diagnostics: `segment_coverage_report` reports
+  per-segment row count, empirical interval coverage, a Wilson score
+  interval, below/above miss rates, mean width, and a status flag,
+  sorted worst coverage gap first. A segment is flagged
+  `undercovering` or `overcovering` only when the Wilson interval
+  excludes the nominal level; segments under `min_segment` rows
+  (default 100) report `insufficient_data` and are never flagged, so
+  a small segment's noisy point estimate is not read as evidence.
+  Missing segment values are their own row. This is the per-segment
+  counterpart of `rolling_coverage`; `evaluate_by_segment` point
+  estimates are unchanged. `dtq evaluate --segment-column city`
+  prints the report.
+- Small-segment partial pooling (opt-in): `segment_shrinkage=k`
+  replaces the hard fallback below `min_segment_calibration` with a
+  blend, weight n/(n+k) on the segment's own adjustment and the rest
+  on the global one, for segments with at least 10 calibration rows.
+  Default 0 keeps the previous behaviour exactly.
+  `calibration_summary()` now reports each segment's
+  `shrinkage_weight` (1.0 own, 0.0 fallback) and the configured
+  shrinkage. A blended adjustment has no exact conformal guarantee.
+  Measured on synthetic data (benchmarks/small_segment_calibration.py,
+  volatile city outcomes scaled by 1.8 in calibration and test,
+  4 seeds, 30 calibration draws each, nominal 0.80): a volatile
+  segment with 40 calibration rows covered 0.137 under the hard
+  fallback, 0.726 with shrinkage k=10, and 0.806 with its own
+  adjustment; a steady segment among volatile ones covered
+  0.997 / 0.957 / 0.798. The own adjustment from a few dozen rows
+  (a lower `min_segment_calibration`) was closest to nominal in both
+  scenarios and had the highest variance across calibration draws;
+  shrinkage trades that variance for bias toward the pooled value
+  and matched or beat the own adjustment on mean absolute gap per
+  draw at several small sizes under a milder 1.25 scale. Synthetic,
+  not a real network. `dtq train --segment-shrinkage 10` wires it
+  through the CLI.
+
 ## 0.3.0
 
 - Mondrian (per-segment) conformal calibration:

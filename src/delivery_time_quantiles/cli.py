@@ -10,7 +10,13 @@ import sys
 import pandas as pd
 
 from .data import load_csv
-from .evaluate import cross_city_split, evaluate, evaluate_by_segment, time_split
+from .evaluate import (
+    cross_city_split,
+    evaluate,
+    evaluate_by_segment,
+    segment_coverage_report,
+    time_split,
+)
 from .models import QuantileDeliveryModel
 from .synthetic import generate_synthetic
 
@@ -51,6 +57,7 @@ def cmd_train(args: argparse.Namespace) -> int:
     model = QuantileDeliveryModel(
         segment_column=args.segment_column,
         min_segment_calibration=args.min_segment_calibration,
+        segment_shrinkage=args.segment_shrinkage,
     ).fit(df)
     with open(args.out, "wb") as fh:
         pickle.dump(model, fh)
@@ -73,8 +80,15 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     with open(args.model, "rb") as fh:
         model = pickle.load(fh)
     df = load_csv(args.csv, require_target=True)
-    metrics = evaluate(df, model.predict(df))
+    predictions = model.predict(df)
+    metrics = evaluate(df, predictions)
     print(json.dumps(metrics, indent=2))
+    if args.segment_column:
+        print(f"Coverage by {args.segment_column} (worst gap first):")
+        report = segment_coverage_report(
+            df, predictions, args.segment_column
+        )
+        print(report.round(3).to_string())
     return 0
 
 
@@ -104,6 +118,14 @@ def main(argv: list[str] | None = None) -> int:
         help="minimum calibration rows for a segment to get its "
              "own adjustment (default 100)",
     )
+    train.add_argument(
+        "--segment-shrinkage", type=float, default=0.0,
+        help="partial pooling strength for segment calibration: "
+             "a segment with n calibration rows gets weight "
+             "n/(n+shrinkage) on its own adjustment and the rest "
+             "on the global one, instead of the hard fallback "
+             "below --min-segment-calibration (default 0, off)",
+    )
     train.set_defaults(func=cmd_train)
 
     predict = sub.add_parser("predict", help="predict quantiles for a CSV")
@@ -115,6 +137,11 @@ def main(argv: list[str] | None = None) -> int:
     evaluate_cmd = sub.add_parser("evaluate", help="evaluate a model on a CSV")
     evaluate_cmd.add_argument("--model", required=True)
     evaluate_cmd.add_argument("--csv", required=True)
+    evaluate_cmd.add_argument(
+        "--segment-column", default=None,
+        help="also print per-segment coverage with a Wilson "
+             "interval and status flag, for example city",
+    )
     evaluate_cmd.set_defaults(func=cmd_evaluate)
 
     args = parser.parse_args(argv)

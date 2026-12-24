@@ -70,7 +70,7 @@ print(evaluate(test, predictions))
 dtq demo                                   # offline synthetic demo
 dtq train    --csv orders.csv --out model.pkl
 dtq predict  --model model.pkl --csv new_orders.csv --out predictions.csv
-dtq evaluate --model model.pkl --csv labelled.csv
+dtq evaluate --model model.pkl --csv labelled.csv --segment-column city
 ```
 
 ## Input schema
@@ -120,6 +120,26 @@ and LaDe style parcel CSVs live in `delivery_time_quantiles.data`; see
   and test (seed 42, not a real network), per-city coverage was
   0.756 / 0.833 / 0.802 against the 0.80 nominal level, where the same
   model with one pooled adjustment covered 0.422 / 0.988 / 0.984.
+- Small-segment partial pooling with `segment_shrinkage` (opt-in,
+  default off): the fallback above is a cliff, so a segment just below
+  `min_segment_calibration` gets the pooled adjustment even when its
+  own rows say it behaves differently. With `segment_shrinkage=k`, a
+  segment with n calibration rows (at least 10) gets weight n/(n+k)
+  on its own adjustment and the rest on the global one, and
+  `calibration_summary()` reports the weight. A blended adjustment has
+  no exact conformal guarantee. In the synthetic harness in
+  benchmarks/small_segment_calibration.py (volatile city scaled by
+  1.8, 4 seeds, 30 calibration draws each), a volatile segment with
+  40 calibration rows covered 0.137 under the hard fallback, 0.726
+  with shrinkage k=10, and 0.806 with its own adjustment; a steady
+  segment among volatile ones covered 0.997 / 0.957 / 0.798. When
+  segments truly differ, the own adjustment from a few dozen rows
+  (a lower `min_segment_calibration`) is closest to nominal, at the
+  highest variance across calibration draws; shrinkage is the
+  stability trade when segments are broadly similar (at a milder 1.25
+  scale its mean absolute coverage gap per draw matched or beat the
+  own adjustment at several small sizes). Synthetic, not a real
+  network.
 - Dependencies: numpy, pandas, scikit-learn only.
 
 ## Evaluation
@@ -132,6 +152,16 @@ and LaDe style parcel CSVs live in `delivery_time_quantiles.data`; see
   intervals at several nominal levels, for plotting the sharpness and
   coverage tradeoff.
 - `evaluate_by_segment`, MAE/coverage by city, rush hour, or any column.
+- `segment_coverage_report`, per-segment coverage with the uncertainty
+  a point estimate hides: row count, empirical coverage, a Wilson
+  score interval, below/above miss rates, mean width, and a status
+  flag, sorted worst coverage gap first. A segment is flagged
+  `undercovering` or `overcovering` only when the Wilson interval
+  excludes the nominal level, and segments under `min_segment` rows
+  (default 100) report `insufficient_data`, so 0.67 coverage on 30
+  rows is not read the same way as 0.76 on 2,000. Missing segment
+  values are reported as their own row. `dtq evaluate
+  --segment-column city` prints it.
 - `rolling_coverage`, coverage drift monitoring after calibration:
   labelled outcomes are grouped into chronological windows, each with
   empirical coverage, a Wilson score interval, the share of outcomes
@@ -183,7 +213,7 @@ If you use this software, please cite it:
 @software{deliverytimequantiles2026,
   author = {Kumbar, Prateek Kumar},
   title = {delivery-time-quantiles},
-  version = {0.3.0},
+  version = {0.4.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/delivery-time-quantiles}
 }

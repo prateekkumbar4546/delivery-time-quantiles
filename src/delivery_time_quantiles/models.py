@@ -34,6 +34,26 @@ class QuantileDeliveryModel:
     drift within a segment breaks it the same way it breaks the
     global adjustment, which is what ``rolling_coverage`` and
     ``calibrate_on`` are for.
+
+    The fallback is a cliff: a segment just below
+    ``min_segment_calibration`` gets the pooled adjustment even when
+    its own rows say it behaves very differently. Setting
+    ``segment_shrinkage`` above 0 replaces the cliff with partial
+    pooling: a segment with at least 10 calibration rows gets
+    ``w * own + (1 - w) * global`` with
+    ``w = n / (n + segment_shrinkage)``, so small segments borrow
+    strength from the pooled adjustment and large segments keep
+    nearly their own. Segments under 10 rows, unseen segments, and
+    missing values still get the global adjustment. A blended
+    adjustment carries no exact conformal guarantee; it trades bias
+    toward the pooled value for a more stable adjustment when
+    segments are broadly similar. When segments truly differ, the
+    segment's own adjustment from a few dozen rows (a lower
+    ``min_segment_calibration``) measured closer to nominal coverage
+    than any blend in the synthetic harness in
+    benchmarks/small_segment_calibration.py, at higher variance
+    across calibration draws. ``calibration_summary`` reports the
+    weight each segment actually got.
     """
 
     def __init__(
@@ -44,6 +64,7 @@ class QuantileDeliveryModel:
         calibrate: bool = True,
         segment_column: str | None = None,
         min_segment_calibration: int = 100,
+        segment_shrinkage: float = 0.0,
         **model_kwargs,
     ) -> None:
         if not 0 < calibration_fraction < 0.9:
@@ -61,6 +82,16 @@ class QuantileDeliveryModel:
                 "min_segment_calibration must be an int >= 10; "
                 "a conformal quantile from fewer rows is noise"
             )
+        if (
+            isinstance(segment_shrinkage, bool)
+            or not isinstance(segment_shrinkage, (int, float))
+            or not np.isfinite(segment_shrinkage)
+            or segment_shrinkage < 0
+        ):
+            raise ValueError(
+                "segment_shrinkage must be a finite number >= 0; "
+                "0 keeps the hard small-segment fallback"
+            )
         self.quantiles = tuple(sorted(quantiles))
         self.calibration_fraction = calibration_fraction
         self.random_state = random_state
@@ -74,14 +105,18 @@ class QuantileDeliveryModel:
         }
         self.segment_column = segment_column
         self.min_segment_calibration = min_segment_calibration
+        self.segment_shrinkage = float(segment_shrinkage)
         self.features_ = FeatureBuilder()
         self.models_: dict[float, HistGradientBoostingRegressor] = {}
         self.conformal_adjustment_: float = 0.0
         # Per-segment Mondrian adjustments and the calibration row
         # counts behind them. Segments absent here use the global
-        # adjustment at predict time.
+        # adjustment at predict time. The weight is how much of a
+        # segment's adjustment is its own (1.0) versus the global
+        # value (0.0, the fallback; between the two under shrinkage).
         self.segment_adjustments_: dict[str, float] = {}
         self.segment_calibration_counts_: dict[str, int] = {}
+        self.segment_shrinkage_weights_: dict[str, float] = {}
 
     def fit(self, df: pd.DataFrame) -> "QuantileDeliveryModel":
         df = require_valid(df, require_target=True)
@@ -107,6 +142,7 @@ class QuantileDeliveryModel:
             self.conformal_adjustment_ = 0.0
             self.segment_adjustments_ = {}
             self.segment_calibration_counts_ = {}
+            self.segment_shrinkage_weights_ = {}
             return self
         self.calibrate_on(cal)
         return self
@@ -143,16 +179,28 @@ class QuantileDeliveryModel:
         self.conformal_adjustment_ = self._adjustment_for(scores)
         self.segment_adjustments_ = {}
         self.segment_calibration_counts_ = {}
+        self.segment_shrinkage_weights_ = {}
         if self.segment_column is not None:
             segments = df[self.segment_column]
             for value in segments.dropna().unique():
                 mask = (segments == value).to_numpy()
                 count = int(mask.sum())
                 self.segment_calibration_counts_[str(value)] = count
-                if count >= self.min_segment_calibration:
+                if getattr(self, "segment_shrinkage", 0.0) > 0:
+                    if count < 10:
+                        continue
+                    weight = count / (count + self.segment_shrinkage)
+                    own = self._adjustment_for(scores[mask])
+                    self.segment_adjustments_[str(value)] = (
+                        weight * own
+                        + (1.0 - weight) * self.conformal_adjustment_
+                    )
+                    self.segment_shrinkage_weights_[str(value)] = weight
+                elif count >= self.min_segment_calibration:
                     self.segment_adjustments_[str(value)] = (
                         self._adjustment_for(scores[mask])
                     )
+                    self.segment_shrinkage_weights_[str(value)] = 1.0
         return self.conformal_adjustment_
 
     def _adjustment_for(self, scores: np.ndarray) -> float:
@@ -166,8 +214,10 @@ class QuantileDeliveryModel:
 
     def calibration_summary(self) -> dict:
         """Global adjustment plus, per segment seen in calibration,
-        its row count, its own adjustment when it had enough rows,
-        and whether prediction falls back to the global value. The
+        its row count, the adjustment it actually gets, how much of
+        that adjustment is its own (``shrinkage_weight``: 1.0 own,
+        0.0 global, between the two under partial pooling), and
+        whether prediction falls back to the global value. The
         fallback flag is the honest part: a segment listed with
         ``fallback=True`` is not Mondrian-calibrated, whatever the
         model was configured with."""
@@ -182,12 +232,20 @@ class QuantileDeliveryModel:
                     own if own is not None
                     else self.conformal_adjustment_
                 ),
+                "shrinkage_weight": (
+                    getattr(
+                        self, "segment_shrinkage_weights_", {}
+                    ).get(value, 0.0)
+                ),
                 "fallback": own is None,
             }
         return {
             "segment_column": self.segment_column,
             "global_adjustment_minutes": self.conformal_adjustment_,
             "min_segment_calibration": self.min_segment_calibration,
+            "segment_shrinkage": getattr(
+                self, "segment_shrinkage", 0.0
+            ),
             "segments": segments,
         }
 

@@ -13,13 +13,14 @@ from .evaluate import (
     evaluate_by_segment,
     pinball_loss,
     rolling_coverage,
+    segment_coverage_report,
 )
 from .features import FeatureBuilder, haversine_km
 from .models import QuantileDeliveryModel
 from .schema import validate
 from .synthetic import generate_synthetic
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 __all__ = [
     "FeatureBuilder",
     "constant_quantile_predictions",
@@ -32,6 +33,7 @@ __all__ = [
     "haversine_km",
     "pinball_loss",
     "rolling_coverage",
+    "segment_coverage_report",
     "run_benchmark",
     "run_calibration_curve",
     "summarise",

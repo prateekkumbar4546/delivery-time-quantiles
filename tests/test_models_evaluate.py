@@ -13,6 +13,7 @@ from delivery_time_quantiles import (
     generate_synthetic,
     pinball_loss,
     rolling_coverage,
+    segment_coverage_report,
 )
 from delivery_time_quantiles.evaluate import cross_city_split, time_split
 
@@ -167,6 +168,111 @@ class TestRollingCoverage(unittest.TestCase):
         self.assertEqual(monitor.loc[0, "n"], 10)
 
 
+class TestSegmentCoverageReport(unittest.TestCase):
+    def _frame(self):
+        # Fixed 20 to 40 minute interval (nominal 0.80 from p10/p90).
+        segments = (
+            ["city_ok"] * 200 + ["city_bad"] * 200 + ["city_wide"] * 200
+            + ["city_small"] * 30 + [None] * 10
+        )
+        outcomes = (
+            [30.0] * 160 + [10.0] * 20 + [50.0] * 20   # city_ok: 0.80
+            + [30.0] * 100 + [50.0] * 100              # city_bad: 0.50
+            + [30.0] * 200                             # city_wide: 1.00
+            + [50.0] * 30                              # city_small: 0.00
+            + [30.0] * 10                              # missing: 1.00
+        )
+        df = pd.DataFrame(
+            {"city": segments, "delivery_minutes": outcomes}
+        )
+        predictions = pd.DataFrame(
+            {"p10": 20.0, "p50": 30.0, "p90": 40.0}, index=df.index
+        )
+        return df, predictions
+
+    def test_report_flags_segments_worst_gap_first(self):
+        df, predictions = self._frame()
+        report = segment_coverage_report(df, predictions, "city")
+        # Worst coverage gap first; the missing-value rows are kept
+        # as their own segment instead of being dropped.
+        self.assertEqual(list(report.index[:2]), ["city_small", "city_bad"])
+        self.assertEqual(len(report), 5)
+        self.assertTrue(report.index.isna().any())
+        self.assertTrue((report["nominal_coverage"] == 0.8).all())
+        self.assertTrue((report["mean_width_minutes"] == 20.0).all())
+        self.assertTrue(
+            (report["coverage_ci_low"] <= report["coverage"]).all()
+        )
+        self.assertTrue(
+            (report["coverage"] <= report["coverage_ci_high"]).all()
+        )
+
+        bad = report.loc["city_bad"]
+        self.assertEqual(bad["n"], 200)
+        self.assertAlmostEqual(bad["coverage"], 0.5)
+        self.assertAlmostEqual(bad["coverage_gap"], -0.3)
+        self.assertAlmostEqual(bad["above_interval_rate"], 0.5)
+        self.assertEqual(bad["status"], "undercovering")
+        self.assertLess(bad["coverage_ci_high"], 0.8)
+
+        self.assertEqual(
+            report.loc["city_ok", "status"], "consistent_with_nominal"
+        )
+        self.assertAlmostEqual(
+            report.loc["city_ok", "below_interval_rate"], 0.1
+        )
+        self.assertEqual(report.loc["city_wide", "status"], "overcovering")
+        # 30 rows all missing is still not a flag: the Wilson
+        # interval is wide and min_segment gates the conclusion.
+        small = report.loc["city_small"]
+        self.assertEqual(small["coverage"], 0.0)
+        self.assertEqual(small["status"], "insufficient_data")
+
+    def test_predictions_matched_by_index(self):
+        df = pd.DataFrame(
+            {
+                "city": ["a"] * 100 + ["b"] * 100,
+                "delivery_minutes": [30.0] * 200,
+            }
+        )
+        predictions = pd.DataFrame(
+            {
+                "p10": [20.0] * 100 + [25.0] * 100,
+                "p90": [40.0] * 100 + [35.0] * 100,
+            },
+            index=df.index,
+        )
+        report = segment_coverage_report(
+            df, predictions.iloc[::-1], "city"
+        )
+        self.assertEqual(report.loc["a", "mean_width_minutes"], 20.0)
+        self.assertEqual(report.loc["b", "mean_width_minutes"], 10.0)
+
+    def test_rejects_bad_inputs(self):
+        df, predictions = self._frame()
+        with self.assertRaises(ValueError):
+            segment_coverage_report(df, predictions, "nowhere")
+        with self.assertRaises(ValueError):
+            segment_coverage_report(df, predictions, "city", min_segment=0)
+        with self.assertRaises(ValueError):
+            segment_coverage_report(df, predictions, "city", confidence=1.5)
+        with self.assertRaises(ValueError):
+            segment_coverage_report(df, predictions.iloc[:5], "city")
+        crossed = predictions.copy()
+        crossed["p10"] = 45.0
+        with self.assertRaises(ValueError):
+            segment_coverage_report(df, crossed, "city")
+        unnamed = predictions.rename(
+            columns={"p10": "low", "p50": "mid", "p90": "high"}
+        )
+        with self.assertRaises(ValueError):
+            segment_coverage_report(df, unnamed, "city")
+        report = segment_coverage_report(
+            df, unnamed, "city", nominal_coverage=0.8
+        )
+        self.assertEqual(len(report), 5)
+
+
 class TestModel(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -297,6 +403,75 @@ class TestMondrianCalibration(unittest.TestCase):
         )
         self.assertFalse(summary["segments"]["city_a"]["fallback"])
 
+    def test_shrinkage_blends_small_segment_adjustment(self):
+        # city_a is the volatile segment; with only 40 calibration
+        # rows the hard fallback gives it the pooled adjustment and
+        # it covers far below nominal. Partial pooling with k=10
+        # puts weight 40/50 on its own adjustment, landing between
+        # the fallback and the own adjustment, and coverage moves
+        # most of the way to nominal. Synthetic data only.
+        small_cal = pd.concat(
+            [
+                self.cal[self.cal["city"] != "city_a"],
+                self.cal[self.cal["city"] == "city_a"].head(40),
+            ]
+        )
+        cliff = copy.deepcopy(self.model)
+        cliff.calibrate_on(small_cal)
+        shrunk = copy.deepcopy(self.model)
+        shrunk.segment_shrinkage = 10.0
+        shrunk.calibrate_on(small_cal)
+        own = copy.deepcopy(self.model)
+        own.min_segment_calibration = 10
+        own.calibrate_on(small_cal)
+
+        summary = shrunk.calibration_summary()
+        self.assertEqual(summary["segment_shrinkage"], 10.0)
+        city_a = summary["segments"]["city_a"]
+        self.assertEqual(city_a["calibration_rows"], 40)
+        self.assertAlmostEqual(city_a["shrinkage_weight"], 0.8)
+        self.assertFalse(city_a["fallback"])
+        global_adj = summary["global_adjustment_minutes"]
+        own_adj = own.calibration_summary()["segments"]["city_a"][
+            "adjustment_minutes"
+        ]
+        self.assertLess(global_adj, city_a["adjustment_minutes"])
+        self.assertLess(city_a["adjustment_minutes"], own_adj)
+        # Large segments keep nearly their own adjustment.
+        city_b = summary["segments"]["city_b"]
+        self.assertAlmostEqual(
+            city_b["shrinkage_weight"],
+            city_b["calibration_rows"] / (city_b["calibration_rows"] + 10),
+        )
+
+        def city_a_gap(model):
+            by_city = evaluate_by_segment(
+                self.test, model.predict(self.test), "city"
+            )
+            return abs(by_city.loc["city_a", "interval_coverage"] - 0.8)
+
+        self.assertLess(city_a_gap(shrunk), city_a_gap(cliff))
+
+    def test_shrinkage_still_falls_back_below_ten_rows(self):
+        model = copy.deepcopy(self.model)
+        model.segment_shrinkage = 10.0
+        tiny_cal = pd.concat(
+            [
+                self.cal[self.cal["city"] != "city_c"],
+                self.cal[self.cal["city"] == "city_c"].head(5),
+            ]
+        )
+        model.calibrate_on(tiny_cal)
+        summary = model.calibration_summary()
+        self.assertTrue(summary["segments"]["city_c"]["fallback"])
+        self.assertEqual(
+            summary["segments"]["city_c"]["shrinkage_weight"], 0.0
+        )
+        self.assertEqual(
+            summary["segments"]["city_c"]["adjustment_minutes"],
+            summary["global_adjustment_minutes"],
+        )
+
     def test_unseen_and_missing_segments_fall_back(self):
         rows = self.test.head(30).copy()
         rows["city"] = ["city_new"] * 15 + [None] * 15
@@ -319,6 +494,15 @@ class TestMondrianCalibration(unittest.TestCase):
         with self.assertRaises(ValueError):
             QuantileDeliveryModel(segment_column="city",
                                   min_segment_calibration=True)
+        with self.assertRaises(ValueError):
+            QuantileDeliveryModel(segment_column="city",
+                                  segment_shrinkage=-1)
+        with self.assertRaises(ValueError):
+            QuantileDeliveryModel(segment_column="city",
+                                  segment_shrinkage=float("nan"))
+        with self.assertRaises(ValueError):
+            QuantileDeliveryModel(segment_column="city",
+                                  segment_shrinkage=True)
 
     def test_uncalibrated_model_has_no_segment_adjustments(self):
         model = copy.deepcopy(self.model)
