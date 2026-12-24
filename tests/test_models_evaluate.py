@@ -512,5 +512,51 @@ class TestMondrianCalibration(unittest.TestCase):
         self.assertEqual(summary["segments"], {})
 
 
+class TestWeatherModel(unittest.TestCase):
+    """Synthetic only: precipitation slows deliveries by construction."""
+
+    @classmethod
+    def setUpClass(cls):
+        df = generate_synthetic(n=4000, seed=42)
+        rng = np.random.default_rng(42)
+        precipitation = np.where(
+            rng.random(len(df)) < 0.6, 0.0, rng.gamma(2.0, 2.0, len(df))
+        )
+        cls.df = df.assign(
+            temperature_c=rng.normal(10.0, 5.0, len(df)),
+            precipitation_mm=precipitation,
+            delivery_minutes=(
+                df["delivery_minutes"] * (1.0 + 0.08 * precipitation)
+            ).round(2),
+        )
+        cls.train, cls.test = time_split(cls.df)
+        cls.model = QuantileDeliveryModel(max_iter=80).fit(cls.train)
+
+    def test_weather_is_used_and_missing_values_predict(self):
+        self.assertEqual(
+            self.model.features_.weather_columns_,
+            ["temperature_c", "precipitation_mm"],
+        )
+        dry = self.test.assign(precipitation_mm=0.0)
+        wet = self.test.assign(precipitation_mm=8.0)
+        self.assertGreater(
+            self.model.predict(wet)["p50"].mean(),
+            self.model.predict(dry)["p50"].mean() + 1.0,
+        )
+        missing = self.test.assign(
+            temperature_c=np.nan, precipitation_mm=np.nan
+        )
+        predictions = self.model.predict(missing)
+        self.assertTrue(np.isfinite(predictions.to_numpy()).all())
+
+    def test_predict_without_weather_columns_raises_clearly(self):
+        with self.assertRaisesRegex(ValueError, "weather"):
+            self.model.predict(
+                self.test.drop(
+                    columns=["temperature_c", "precipitation_mm"]
+                )
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

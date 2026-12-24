@@ -20,7 +20,7 @@ from .models import QuantileDeliveryModel
 from .schema import validate
 from .synthetic import generate_synthetic
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 __all__ = [
     "FeatureBuilder",
     "constant_quantile_predictions",

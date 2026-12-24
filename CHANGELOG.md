@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.5.0
+
+- Opt-in hourly weather features: `join_hourly_weather` appended
+  `temperature_c` and `precipitation_mm`, but the feature builder
+  ignored them, so joined data produced silently identical
+  predictions. Now, when the training frame carries both columns,
+  they are numeric features under those names, including through
+  `dtq train` on a CSV with both columns. Training data with exactly
+  one of the two raises instead of silently ignoring it; training
+  data with neither keeps the previous feature set exactly, and
+  weather columns that only appear at prediction time are ignored
+  because the fitted model has no weights for them. A model fitted
+  with weather requires both columns at prediction time and raises a
+  clear error when they are missing. Missing measurements within the
+  columns stay missing rather than becoming zero, since 0 mm and
+  0 degrees are real measurements and an unmatched city/hour is not
+  evidence for either; the gradient-boosted models handle missing
+  values natively. Non-numeric or infinite weather values raise.
+  Retrospective weather may not have been available at prediction
+  time; docs/datasets.md keeps that caution. Measured on synthetic
+  data (benchmarks/weather_features.py, hourly weather joined by
+  city and hour, precipitation slows deliveries 6% per mm by
+  construction, temperature has no effect, 4 seeds, 6,000 rows per
+  seed, chronological split, nominal 0.80): MAE was 5.870 minutes
+  without weather, 5.509 with weather, and 5.597 with both weather
+  columns blanked on a random 20% of training and test rows; mean
+  interval width was 19.003 / 18.110 / 18.222 minutes at coverage
+  0.796 / 0.795 / 0.796. Coverage barely moves because conformal
+  calibration already targets the nominal level; the gain shows up
+  as sharper intervals and lower MAE. Synthetic, not a real network
+  or a real weather effect.
+
 ## 0.4.0
 
 - Segment coverage diagnostics: `segment_coverage_report` reports

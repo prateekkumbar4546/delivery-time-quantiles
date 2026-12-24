@@ -23,7 +23,12 @@ REQUIRED_COLUMNS = [
     "zone_id",
 ]
 TARGET_COLUMN = "delivery_minutes"
-OPTIONAL_COLUMNS = [TARGET_COLUMN, "zone_density"]
+OPTIONAL_COLUMNS = [
+    TARGET_COLUMN,
+    "zone_density",
+    "temperature_c",
+    "precipitation_mm",
+]
 
 _NUMERIC_RANGES = {
     "pickup_lat": (-90, 90),

@@ -6,7 +6,7 @@ authors:
   - family-names: Kumbar
     given-names: Prateek Kumar
 abstract: "Calibrated quantile forecasts for last-mile delivery time, with honest evaluation of whether prediction intervals contain the truth as often as they claim."
-version: 0.4.0
+version: 0.5.0
 repository-code: "https://github.com/prateekkumbar4546/delivery-time-quantiles"
 url: "https://github.com/prateekkumbar4546/delivery-time-quantiles"
 license: MIT

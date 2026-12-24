@@ -1,5 +1,6 @@
 import unittest
 
+import numpy as np
 import pandas as pd
 
 from delivery_time_quantiles import generate_synthetic, validate
@@ -144,6 +145,96 @@ class TestHourlyWeather(unittest.TestCase):
             data.join_hourly_weather(self.deliveries.assign(pickup_time=None), self.weather)
         with self.assertRaisesRegex(ValueError, "temperature_c"):
             data.join_hourly_weather(self.deliveries.assign(temperature_c=0), self.weather)
+
+
+class TestWeatherFeatures(unittest.TestCase):
+    def setUp(self):
+        self.df = generate_synthetic(n=300, seed=11)
+        rng = np.random.default_rng(11)
+        self.with_weather = self.df.assign(
+            temperature_c=rng.normal(10.0, 5.0, len(self.df)),
+            precipitation_mm=np.where(
+                rng.random(len(self.df)) < 0.7,
+                0.0,
+                rng.gamma(2.0, 1.5, len(self.df)),
+            ),
+        )
+
+    def test_weather_columns_become_features_when_present_at_fit(self):
+        builder = FeatureBuilder().fit(self.with_weather)
+        features = builder.transform(self.with_weather)
+        self.assertEqual(
+            builder.weather_columns_,
+            ["temperature_c", "precipitation_mm"],
+        )
+        self.assertEqual(
+            list(features.columns)[-2:],
+            ["temperature_c", "precipitation_mm"],
+        )
+        self.assertEqual(builder.feature_names_, list(features.columns))
+        np.testing.assert_allclose(
+            features["precipitation_mm"].to_numpy(),
+            self.with_weather["precipitation_mm"].to_numpy(),
+        )
+
+    def test_no_weather_at_fit_keeps_feature_set_unchanged(self):
+        plain = FeatureBuilder().fit(self.df)
+        plain_features = plain.transform(self.df)
+        self.assertEqual(plain.weather_columns_, [])
+        self.assertNotIn("temperature_c", plain_features.columns)
+        self.assertNotIn("precipitation_mm", plain_features.columns)
+        # Weather appearing only at transform time is ignored: the
+        # fitted feature set is fixed at fit time.
+        pd.testing.assert_frame_equal(
+            plain.transform(self.with_weather), plain_features
+        )
+
+    def test_missing_weather_values_stay_missing(self):
+        frame = self.with_weather.copy()
+        frame.loc[frame.index[:20], ["temperature_c", "precipitation_mm"]] = np.nan
+        builder = FeatureBuilder().fit(frame)
+        features = builder.transform(frame)
+        self.assertTrue(
+            features[["temperature_c", "precipitation_mm"]]
+            .iloc[:20].isna().all().all()
+        )
+        self.assertFalse(
+            features[["temperature_c", "precipitation_mm"]]
+            .iloc[20:].isna().any().any()
+        )
+
+    def test_partial_weather_at_fit_raises(self):
+        for column in ("temperature_c", "precipitation_mm"):
+            with self.subTest(column=column), self.assertRaisesRegex(
+                ValueError, "opt-in as a pair"
+            ):
+                FeatureBuilder().fit(self.df.assign(**{column: 1.0}))
+
+    def test_weather_fitted_builder_requires_columns_at_transform(self):
+        builder = FeatureBuilder().fit(self.with_weather)
+        with self.assertRaisesRegex(ValueError, "precipitation_mm"):
+            builder.transform(self.df)
+        with self.assertRaisesRegex(ValueError, "temperature_c"):
+            builder.transform(
+                self.with_weather.drop(columns=["temperature_c"])
+            )
+
+    def test_non_numeric_and_infinite_weather_raise(self):
+        builder = FeatureBuilder().fit(self.with_weather)
+        bad = self.with_weather.assign(temperature_c="warm")
+        with self.assertRaisesRegex(ValueError, "temperature_c.*non-numeric"):
+            builder.transform(bad)
+        bad = self.with_weather.assign(precipitation_mm=np.inf)
+        with self.assertRaisesRegex(ValueError, "precipitation_mm.*infinite"):
+            builder.transform(bad)
+
+    def test_refit_without_weather_drops_weather_features(self):
+        builder = FeatureBuilder().fit(self.with_weather)
+        builder.fit(self.df)
+        self.assertEqual(builder.weather_columns_, [])
+        self.assertNotIn(
+            "temperature_c", builder.transform(self.df).columns
+        )
 
 
 if __name__ == "__main__":

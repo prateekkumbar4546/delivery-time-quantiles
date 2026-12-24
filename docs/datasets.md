@@ -80,8 +80,20 @@ those fields to the table above. Follow [Open-Meteo's data licence and attributi
 (CC BY 4.0); record the source and your transformations. The adapter does not
 fetch or bundle data. Retrospective observations or reanalysis may not have
 been available when a prediction was made. Do not treat them as live features
-without verifying their availability at the prediction timestamp. The default
-feature builder and model do not use the added columns automatically.
+without verifying their availability at the prediction timestamp.
+
+Weather is opt-in at training time. When the training frame carries both
+`temperature_c` and `precipitation_mm`, the feature builder includes them as
+numeric features under those names, so a model trained on joined data uses
+them, including through `dtq train` on a CSV with both columns. Training
+data with exactly one of the two columns raises an error instead of silently
+ignoring it. Training data with neither keeps the non-weather feature set,
+and weather columns that only appear at prediction time are ignored, because
+the fitted model has no weights for them. A model fitted with weather
+requires both columns at prediction time and raises a clear error when they
+are missing. Missing measurements within the columns stay missing rather
+than becoming zero, since 0 mm and 0 degrees are real measurements; the
+gradient-boosted models handle missing values natively.
 
 ## Your own data
 

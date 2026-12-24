@@ -87,6 +87,7 @@ One row per delivery stop / order:
 | `package_weight_kg`, `package_volume_l`, `items_count` | Load |
 | `zone_id` | Delivery zone identifier |
 | `zone_density` | Optional: orders per zone-hour |
+| `temperature_c`, `precipitation_mm` | Optional pair: hourly weather, opt-in features when both are present in training data |
 | `delivery_minutes` | Target (required for training/evaluation) |
 
 `delivery_time_quantiles.validate(df)` returns schema problems as a list
@@ -100,6 +101,25 @@ and LaDe style parcel CSVs live in `delivery_time_quantiles.data`; see
   flags, package load, load per item, zone density (learned from training
   data when not supplied), zone id, city indicators (unseen cities map to
   all-zero, enabling cross-city evaluation).
+- Opt-in hourly weather: when training data carries both
+  `temperature_c` and `precipitation_mm` (see
+  [docs/datasets.md](docs/datasets.md) for the offline join), they are
+  numeric features; training data with exactly one of them raises
+  instead of silently ignoring it, and training data with neither keeps
+  the feature set above exactly. Missing measurements stay missing
+  rather than becoming zero, since 0 mm and 0 degrees are real values,
+  and the gradient-boosted models handle missing values natively. A
+  model fitted with weather requires both columns at prediction time.
+  Retrospective weather may not have been available at prediction time,
+  so verify availability before treating joined observations as live
+  features. In the synthetic harness in
+  benchmarks/weather_features.py (precipitation slows deliveries 6%
+  per mm by construction, temperature has no effect, 4 seeds,
+  chronological split), adding weather cut MAE from 5.870 to 5.509
+  minutes and mean interval width from 19.003 to 18.110 at the same
+  roughly 0.795 coverage against the 0.80 nominal level; blanking
+  both weather columns on 20% of rows gave MAE 5.597 and width
+  18.222. Synthetic, not a real network or a real weather effect.
 - One `HistGradientBoostingRegressor` per quantile (scikit-learn),
   quantile-crossing removal, and split-conformal calibration of the outer
   interval on a held-out slice. `model.calibrate_on(local_df)` resets
@@ -195,7 +215,7 @@ Full tables, cleaning rules, and reproduction commands:
 
 ## Roadmap
 
-- Weather and traffic-speed feature adapters for public feeds.
+- Traffic-speed feature adapters for public feeds.
 - Route-sequence features (stop position, remaining stops) for
   multi-stop routes.
 - Benchmarks on the remaining LaDe cities and Amazon Last Mile routes.
@@ -213,7 +233,7 @@ If you use this software, please cite it:
 @software{deliverytimequantiles2026,
   author = {Kumbar, Prateek Kumar},
   title = {delivery-time-quantiles},
-  version = {0.4.0},
+  version = {0.5.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/delivery-time-quantiles}
 }
