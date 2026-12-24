@@ -22,7 +22,7 @@ by segment, chronological splits, and cross-city generalisation tests.
 ## Quickstart
 
 ```bash
-git clone https://github.com/<owner>/delivery-time-quantiles.git
+git clone https://github.com/prateekkumbar4546/delivery-time-quantiles.git
 cd delivery-time-quantiles
 python -m venv .venv
 .venv/bin/pip install -e .
