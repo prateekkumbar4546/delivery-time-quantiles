@@ -13,6 +13,7 @@ from delivery_time_quantiles import (
     evaluate_by_segment,
     generate_synthetic,
     interval_score,
+    paired_score_difference,
     pinball_loss,
     pit_histogram_report,
     pit_values,
@@ -601,6 +602,134 @@ class TestWeightedIntervalScore(unittest.TestCase):
             weighted_interval_score(y, crossed)
         with self.assertRaises(ValueError):
             weighted_interval_score([30.0], good)
+
+
+class TestPairedScoreDifference(unittest.TestCase):
+    def _forecasts(self, n=400, seed=3):
+        rng = np.random.default_rng(seed)
+        y = rng.normal(30.0, 6.0, n)
+        good = pd.DataFrame(
+            {"p10": y - 8.0, "p50": y + rng.normal(0.0, 1.0, n),
+             "p90": y + 8.0}
+        )
+        good["p50"] = good["p50"].clip(good["p10"], good["p90"])
+        return y, good
+
+    def test_means_match_the_scalar_scores(self):
+        y, good = self._forecasts()
+        shifted = good - 4.0
+        result = paired_score_difference(y, good, shifted)
+        self.assertAlmostEqual(
+            result["mean_score_a_minutes"],
+            weighted_interval_score(y, good),
+        )
+        self.assertAlmostEqual(
+            result["mean_score_b_minutes"],
+            weighted_interval_score(y, shifted),
+        )
+        self.assertAlmostEqual(
+            result["difference_b_minus_a_minutes"],
+            result["mean_score_b_minutes"]
+            - result["mean_score_a_minutes"],
+        )
+        interval = paired_score_difference(
+            y, good, shifted, score="interval_score"
+        )
+        self.assertAlmostEqual(
+            interval["mean_score_a_minutes"],
+            interval_score(y, good["p10"], good["p90"], 0.8),
+        )
+
+    def test_clearly_worse_forecast_loses_and_better_wins(self):
+        y, good = self._forecasts()
+        worse = paired_score_difference(y, good, good - 4.0)
+        self.assertEqual(worse["verdict"], "a_better")
+        self.assertGreater(worse["difference_ci_low_minutes"], 0.0)
+        self.assertLess(worse["bootstrap_share_b_better"], 0.05)
+        better = paired_score_difference(y, good - 4.0, good)
+        self.assertEqual(better["verdict"], "b_better")
+        self.assertLess(better["difference_ci_high_minutes"], 0.0)
+
+    def test_identical_forecasts_are_never_a_win(self):
+        y, good = self._forecasts()
+        result = paired_score_difference(y, good, good.copy())
+        self.assertEqual(result["difference_b_minus_a_minutes"], 0.0)
+        self.assertEqual(result["difference_ci_low_minutes"], 0.0)
+        self.assertEqual(result["difference_ci_high_minutes"], 0.0)
+        self.assertEqual(result["verdict"], "inconclusive")
+
+    def test_small_samples_report_insufficient_data(self):
+        y, good = self._forecasts(n=20)
+        result = paired_score_difference(y, good, good - 4.0)
+        self.assertEqual(result["verdict"], "insufficient_data")
+        self.assertEqual(result["n"], 20)
+
+    def test_pairing_cancels_row_difficulty(self):
+        # Both forecasts share the same large row-to-row score
+        # swings; only a small constant separates them. An unpaired
+        # comparison would drown that constant in the shared swings,
+        # the paired interval must not.
+        rng = np.random.default_rng(5)
+        n = 300
+        y = rng.normal(30.0, 25.0, n)
+        base = pd.DataFrame(
+            {"p10": [22.0] * n, "p50": [30.0] * n, "p90": [38.0] * n}
+        )
+        result = paired_score_difference(y, base, base + 0.5)
+        width = (
+            result["difference_ci_high_minutes"]
+            - result["difference_ci_low_minutes"]
+        )
+        self.assertLess(width, 1.0)
+
+    def test_block_bootstrap_runs_and_is_reproducible(self):
+        y, good = self._forecasts()
+        first = paired_score_difference(
+            y, good, good - 1.0, block_size=20, seed=7
+        )
+        second = paired_score_difference(
+            y, good, good - 1.0, block_size=20, seed=7
+        )
+        self.assertEqual(first, second)
+        self.assertEqual(first["block_size"], 20)
+        self.assertLessEqual(
+            first["difference_ci_low_minutes"],
+            first["difference_ci_high_minutes"],
+        )
+
+    def test_index_alignment_and_column_order(self):
+        y, good = self._forecasts(n=100)
+        shuffled = (good - 4.0).iloc[::-1][["p90", "p50", "p10"]]
+        result = paired_score_difference(y, good, shuffled)
+        self.assertAlmostEqual(
+            result["mean_score_b_minutes"],
+            weighted_interval_score(y, good - 4.0),
+        )
+
+    def test_rejects_bad_inputs(self):
+        y, good = self._forecasts(n=100)
+        with self.assertRaises(ValueError):
+            paired_score_difference(y, good, good.drop(columns=["p90"]))
+        with self.assertRaises(ValueError):
+            paired_score_difference(y, good, good, score="mae")
+        with self.assertRaises(ValueError):
+            paired_score_difference(y, good, good, n_bootstrap=10)
+        with self.assertRaises(ValueError):
+            paired_score_difference(y, good, good, block_size=0)
+        with self.assertRaises(ValueError):
+            paired_score_difference(y, good, good, confidence=1.0)
+        with self.assertRaises(ValueError):
+            paired_score_difference(y[:-1], good, good)
+        crossed = good.copy()
+        crossed["p10"] = crossed["p90"] + 1.0
+        with self.assertRaises(ValueError):
+            paired_score_difference(y, good, crossed)
+        with self.assertRaises(ValueError):
+            paired_score_difference(
+                y, good.drop(columns=["p50"]),
+                good.drop(columns=["p50"]),
+                score="median_absolute_error",
+            )
 
 
 class TestPitHistogram(unittest.TestCase):

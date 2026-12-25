@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.10.0
+
+- Paired score comparison: two mean scores on one test set always
+  differ, and the smaller one is not thereby the better forecast,
+  because hard deliveries inflate both scores and easy ones
+  deflate both. `paired_score_difference` compares two forecasts
+  on identical rows through the per-row score difference, which
+  cancels row difficulty, and bootstraps rows to put an interval
+  on the mean difference. The score is the weighted interval
+  score by default, or the outer interval score, or median
+  absolute error; both forecasts must carry the same quantile
+  columns, since comparing different quantile claims under one
+  score changes what the score measures. The verdict is
+  `a_better` or `b_better` only when the whole interval sits on
+  one side of zero, `inconclusive` when it straddles zero, and
+  `insufficient_data` under 30 rows. Identical forecasts return a
+  difference of exactly zero and `inconclusive`. `block_size`
+  above 1 resamples circular blocks of consecutive rows, for
+  outcomes correlated in time (one storm, one city, one hour)
+  where single-row resampling understates the uncertainty. The
+  interval does not repair selection on the test set: comparing
+  many variants and reporting the winner still overstates the
+  winner. Measured on synthetic data
+  (benchmarks/paired_comparison.py, 4 seeds, 4,000 train / 1,000
+  calibration / 3,000 test chronological rows): shifting every
+  quantile down 8 minutes lost by 2.569 weighted interval score
+  minutes against the model (95% interval 2.452 to 2.690) and
+  halving the half-widths lost by 0.310 (0.265 to 0.356), both
+  `a_better` on all 4 seeds, and the biased forecast still lost
+  clearly on the first 150 test rows alone (2.940, interval 2.417
+  to 3.459). Widening the half-widths by 2 percent also read
+  `a_better` on all 4 seeds at a mean difference of 0.004
+  minutes, which is the caution the report is built around: a
+  clear verdict is not a material difference. Synthetic, not a
+  real network.
+
 ## 0.9.0
 
 - PIT histogram diagnostics: per-quantile calibration checks each

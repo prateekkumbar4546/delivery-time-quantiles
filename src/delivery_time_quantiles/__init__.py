@@ -13,6 +13,7 @@ from .evaluate import (
     evaluate,
     evaluate_by_segment,
     interval_score,
+    paired_score_difference,
     pinball_loss,
     pit_histogram_report,
     pit_values,
@@ -26,7 +27,7 @@ from .models import QuantileDeliveryModel
 from .schema import validate
 from .synthetic import generate_synthetic
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 __all__ = [
     "FeatureBuilder",
     "constant_quantile_predictions",
@@ -39,6 +40,7 @@ __all__ = [
     "generate_synthetic",
     "haversine_km",
     "interval_score",
+    "paired_score_difference",
     "pinball_loss",
     "pit_histogram_report",
     "pit_values",

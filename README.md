@@ -261,6 +261,28 @@ and LaDe style parcel CSVs live in `delivery_time_quantiles.data`; see
   reads as better than nominal. With only `p10`/`p50`/`p90` the
   interpolation is coarse, so the shape is a diagnostic, not a
   formal uniformity test. Synthetic, not a real network.
+- `paired_score_difference`, whether one forecast actually beats
+  another on the same rows: the per-row score difference (weighted
+  interval score by default, or interval score, or median absolute
+  error) cancels row difficulty that inflates or deflates both
+  scores together, and a bootstrap over rows puts an interval on
+  the mean difference, with a verdict of `a_better`, `b_better`,
+  `inconclusive`, or `insufficient_data` under 30 rows. Identical
+  forecasts return a difference of exactly zero and
+  `inconclusive`, never a win. `block_size` above 1 resamples
+  circular blocks of consecutive rows for time-correlated outcomes
+  (one storm moving many deliveries at once), where resampling
+  single rows would understate the uncertainty. In the synthetic
+  harness in benchmarks/paired_comparison.py (4 seeds, 4,000 train
+  / 1,000 calibration / 3,000 test chronological rows), shifting
+  every quantile down 8 minutes lost by 2.569 weighted interval
+  score minutes (95% interval 2.452 to 2.690) and halving the
+  half-widths lost by 0.310 (0.265 to 0.356), both `a_better` on
+  every seed, while widening the half-widths by 2 percent also
+  read `a_better` on every seed at a difference of only 0.004
+  minutes: a statistically clear win can be too small to matter,
+  so read the difference against the mean scores, not just the
+  verdict. Synthetic, not a real network.
 - `coverage_width_curve`, empirical coverage and mean width for
   intervals at several nominal levels, for plotting the sharpness and
   coverage tradeoff.
@@ -351,7 +373,7 @@ If you use this software, please cite it:
 @software{deliverytimequantiles2026,
   author = {Kumbar, Prateek Kumar},
   title = {delivery-time-quantiles},
-  version = {0.9.0},
+  version = {0.10.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/delivery-time-quantiles}
 }

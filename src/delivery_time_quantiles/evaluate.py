@@ -158,22 +158,241 @@ def weighted_interval_score(y_true, predictions: pd.DataFrame) -> float:
             "prediction rows cross: a lower quantile exceeds a "
             "higher one"
         )
+    return float(np.mean(_weighted_interval_score_rows(y, predictions)))
+
+
+def _interval_score_rows(y, lower, upper, nominal_coverage):
+    """Per-row Winkler interval score; its mean is ``interval_score``."""
+    alpha = 1.0 - nominal_coverage
+    return (upper - lower) + (2.0 / alpha) * (
+        np.maximum(lower - y, 0.0) + np.maximum(y - upper, 0.0)
+    )
+
+
+def _weighted_interval_score_rows(y, predictions):
+    """Per-row weighted interval score; its mean is the WIS.
+
+    Assumes the caller has already validated the forecast the way
+    ``weighted_interval_score`` does. Kept separate so a paired
+    comparison can resample rows without recomputing the score
+    definition in a second place.
+    """
+    pairs = _quantile_columns(predictions)
+    by_level = {level: column for level, column in pairs}
     median = pd.to_numeric(
         predictions[by_level[0.5]], errors="coerce"
     ).to_numpy(dtype=float)
-    total = 0.5 * float(np.mean(np.abs(y - median)))
-    for level, low_column, high_column in intervals:
+    total = 0.5 * np.abs(y - median)
+    n_pairs = 0
+    for level, column in pairs:
+        if level >= 0.5:
+            continue
+        upper_level = round(1.0 - level, 2)
+        lower = pd.to_numeric(
+            predictions[column], errors="coerce"
+        ).to_numpy(dtype=float)
+        upper = pd.to_numeric(
+            predictions[by_level[upper_level]], errors="coerce"
+        ).to_numpy(dtype=float)
         alpha = 2.0 * level
+        total = total + (alpha / 2.0) * _interval_score_rows(
+            y, lower, upper, 1.0 - alpha
+        )
+        n_pairs += 1
+    return total / (n_pairs + 0.5)
+
+
+def _per_row_scores(y, predictions, score):
+    """Per-row proper score in minutes for one forecast.
+
+    Validation is delegated to the scalar score where one exists, so
+    a forecast the scalar score rejects (crossed rows, an unpaired
+    quantile, non-finite values) is rejected here with the same
+    error rather than scored under looser rules.
+    """
+    if score == "weighted_interval_score":
+        weighted_interval_score(y, predictions)
+        return _weighted_interval_score_rows(y, predictions)
+    if score == "interval_score":
+        pairs = _quantile_columns(predictions)
+        if len(pairs) < 2:
+            raise ValueError(
+                "interval score needs at least two quantile columns"
+            )
+        (low_level, low_column), (high_level, high_column) = (
+            pairs[0], pairs[-1]
+        )
         lower = pd.to_numeric(
             predictions[low_column], errors="coerce"
         ).to_numpy(dtype=float)
         upper = pd.to_numeric(
             predictions[high_column], errors="coerce"
         ).to_numpy(dtype=float)
-        total += (alpha / 2.0) * interval_score(
-            y, lower, upper, 1.0 - alpha
+        nominal = high_level - low_level
+        interval_score(y, lower, upper, nominal)
+        return _interval_score_rows(y, lower, upper, nominal)
+    if score == "median_absolute_error":
+        pairs = _quantile_columns(predictions)
+        by_level = {level: column for level, column in pairs}
+        if 0.5 not in by_level:
+            raise ValueError(
+                "median absolute error needs a p50 median column"
+            )
+        median = pd.to_numeric(
+            predictions[by_level[0.5]], errors="coerce"
+        ).to_numpy(dtype=float)
+        if not (np.isfinite(y).all() and np.isfinite(median).all()):
+            raise ValueError("target and predictions must be finite numbers")
+        return np.abs(y - median)
+    raise ValueError(
+        "score must be 'weighted_interval_score', 'interval_score', "
+        f"or 'median_absolute_error', got {score!r}"
+    )
+
+
+def paired_score_difference(
+    y_true,
+    predictions_a: pd.DataFrame,
+    predictions_b: pd.DataFrame,
+    score: str = "weighted_interval_score",
+    n_bootstrap: int = 2000,
+    confidence: float = 0.95,
+    block_size: int = 1,
+    min_rows: int = 30,
+    seed: int = 0,
+) -> dict:
+    """Is forecast B actually better than A on the same rows?
+
+    Two mean scores on one test set always differ by some amount,
+    and the smaller one is not thereby the better forecast: hard
+    deliveries inflate both scores, easy ones deflate both, and a
+    gap of a few hundredths of a minute can be one storm. Because
+    both forecasts are judged on identical rows, the comparison is
+    paired: the per-row score difference ``score_b - score_a``
+    cancels row difficulty, and a bootstrap over rows (resampling
+    the differences with replacement) puts an interval on the mean
+    difference. Negative means B scores lower, which for a proper
+    score is better. ``verdict`` is ``b_better`` or ``a_better``
+    only when the whole interval sits on one side of zero,
+    ``inconclusive`` when it straddles zero, and
+    ``insufficient_data`` under ``min_rows`` rows, where a bootstrap
+    interval would dress up noise as precision. Identical forecasts
+    return a difference of exactly zero and ``inconclusive``, never
+    a win.
+
+    ``score`` is ``weighted_interval_score`` (the whole claimed
+    distribution, and the default), ``interval_score`` (the outer
+    pair only), or ``median_absolute_error``. Both forecasts must
+    carry the same quantile columns: comparing a p10/p50/p90 claim
+    against a p25/p50/p75 claim under one score would change what
+    the score measures between the two sides. ``predictions_b`` is
+    matched to ``predictions_a`` by index when the indexes agree,
+    and positionally otherwise; ``y_true`` is positional against
+    ``predictions_a``.
+
+    Rows are resampled one at a time by default, which treats them
+    as independent. Delivery rows often are not: one storm, one
+    city, one hour moves many outcomes together, and an
+    independence bootstrap then understates the uncertainty. Pass
+    ``block_size`` above 1 with rows in chronological order to
+    resample circular blocks of consecutive rows instead, keeping
+    that local correlation inside each resample. The block length
+    is a judgement about how long the correlation lasts, not
+    something the data here can choose for you.
+
+    The interval is about the mean score difference on rows like
+    these, nothing more. It does not repair selection on the test
+    set (comparing many variants and reporting the winner still
+    overstates the winner), it says nothing about coverage, and a
+    statistically clear win can still be too small to matter: read
+    ``difference_b_minus_a_minutes`` against the mean scores, not
+    just the verdict.
+    """
+    for name, value, floor in (
+        ("n_bootstrap", n_bootstrap, 100),
+        ("block_size", block_size, 1),
+        ("min_rows", min_rows, 1),
+    ):
+        if isinstance(value, bool) or int(value) != value \
+                or value < floor:
+            raise ValueError(
+                f"{name} must be an integer of at least {floor}"
+            )
+    if not 0.0 < confidence < 1.0:
+        raise ValueError("confidence must be in (0, 1)")
+    y = np.asarray(y_true, dtype=float)
+    if y.size == 0:
+        raise ValueError("y_true must not be empty")
+    if len(predictions_a) != y.size or len(predictions_b) != y.size:
+        raise ValueError(
+            "both forecasts must have one row per y_true value"
         )
-    return total / (len(intervals) + 0.5)
+    if set(map(str, predictions_a.columns)) != set(
+        map(str, predictions_b.columns)
+    ):
+        raise ValueError(
+            "both forecasts must carry the same quantile columns; "
+            "a score comparison across different quantile claims "
+            "changes what the score measures"
+        )
+    if predictions_b.index.equals(predictions_a.index) or (
+        predictions_b.index.is_unique
+        and predictions_a.index.is_unique
+        and set(predictions_b.index) == set(predictions_a.index)
+    ):
+        predictions_b = predictions_b.loc[predictions_a.index]
+    predictions_b = predictions_b[list(predictions_a.columns)]
+
+    scores_a = _per_row_scores(y, predictions_a, score)
+    scores_b = _per_row_scores(y, predictions_b, score)
+    differences = scores_b - scores_a
+    n = int(y.size)
+
+    rng = np.random.default_rng(seed)
+    boot_means = np.empty(n_bootstrap, dtype=float)
+    # Chunked so a large test set times many resamples stays a
+    # modest index matrix rather than one giant allocation.
+    done = 0
+    while done < n_bootstrap:
+        take = min(250, n_bootstrap - done)
+        if block_size == 1:
+            index = rng.integers(0, n, size=(take, n))
+        else:
+            n_blocks = -(-n // block_size)
+            starts = rng.integers(0, n, size=(take, n_blocks))
+            offsets = np.arange(block_size)
+            index = (
+                (starts[:, :, None] + offsets) % n
+            ).reshape(take, n_blocks * block_size)[:, :n]
+        boot_means[done:done + take] = differences[index].mean(axis=1)
+        done += take
+    tail = (1.0 - confidence) / 2.0
+    ci_low, ci_high = (
+        float(value)
+        for value in np.quantile(boot_means, [tail, 1.0 - tail])
+    )
+    if n < min_rows:
+        verdict = "insufficient_data"
+    elif ci_high < 0.0:
+        verdict = "b_better"
+    elif ci_low > 0.0:
+        verdict = "a_better"
+    else:
+        verdict = "inconclusive"
+    return {
+        "score": score,
+        "n": n,
+        "mean_score_a_minutes": float(np.mean(scores_a)),
+        "mean_score_b_minutes": float(np.mean(scores_b)),
+        "difference_b_minus_a_minutes": float(np.mean(differences)),
+        "difference_ci_low_minutes": ci_low,
+        "difference_ci_high_minutes": ci_high,
+        "confidence": float(confidence),
+        "n_bootstrap": int(n_bootstrap),
+        "block_size": int(block_size),
+        "bootstrap_share_b_better": float(np.mean(boot_means < 0.0)),
+        "verdict": verdict,
+    }
 
 
 def quantile_calibration_report(
