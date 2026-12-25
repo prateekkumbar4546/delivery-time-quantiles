@@ -64,6 +64,212 @@ def interval_score(y_true, lower, upper, nominal_coverage: float = 0.8) -> float
     return float(np.mean((upper - lower) + penalty))
 
 
+def _quantile_columns(predictions: pd.DataFrame) -> list[tuple[float, str]]:
+    """``(quantile, column)`` pairs from ``pXX`` columns, sorted.
+
+    Every prediction column must follow the ``pXX`` convention the
+    rest of the toolkit emits, with a distinct level in (0, 1): a
+    column that cannot be read as a quantile level is a caller
+    error, not something to guess at.
+    """
+    pairs = []
+    for column in predictions.columns:
+        name = str(column)
+        try:
+            level = int(name[1:]) / 100
+        except (IndexError, ValueError):
+            raise ValueError(
+                "prediction columns must be pXX quantile columns, "
+                f"got {name!r}"
+            ) from None
+        if not name.startswith("p") or not 0.0 < level < 1.0:
+            raise ValueError(
+                "prediction columns must be pXX quantile columns "
+                f"with a level in (0, 1), got {name!r}"
+            )
+        pairs.append((level, column))
+    levels = [level for level, _ in pairs]
+    if len(set(levels)) != len(levels):
+        raise ValueError("prediction columns repeat a quantile level")
+    return sorted(pairs)
+
+
+def weighted_interval_score(y_true, predictions: pd.DataFrame) -> float:
+    """Weighted interval score (WIS) for a set of quantile forecasts.
+
+    ``interval_score`` prices one interval; a forecast that emits
+    several quantiles claims a whole distribution, and scoring only
+    the outer interval ignores whether the inner quantiles and the
+    median are honest. WIS is the standard proper score for that
+    claim: for each symmetric pair around the median (``p10`` /
+    ``p90`` is the 80% interval, ``p25`` / ``p75`` the 50% one) it
+    takes the interval score at that level, weights it by
+    ``alpha / 2``, adds half the median absolute error, and divides
+    by ``pairs + 0.5``. Lower is better, in minutes, and a forecast
+    cannot improve it by widening one interval while leaving a
+    biased median or a misshaped inner interval in place.
+
+    ``predictions`` must carry a ``p50`` column and at least one
+    symmetric pair; an unpaired quantile raises rather than being
+    silently dropped, because dropping it would change what the
+    score claims to measure. Rows must not cross: a lower quantile
+    above a higher one is a broken forecast, not a scoreable one.
+    """
+    y = np.asarray(y_true, dtype=float)
+    if y.size == 0:
+        raise ValueError("y_true must not be empty")
+    if len(predictions) != y.size:
+        raise ValueError("predictions must have one row per y_true value")
+    pairs = _quantile_columns(predictions)
+    by_level = {level: column for level, column in pairs}
+    if 0.5 not in by_level:
+        raise ValueError(
+            "weighted interval score needs a p50 median column"
+        )
+    intervals = []
+    for level, column in pairs:
+        if level >= 0.5:
+            continue
+        upper_level = round(1.0 - level, 2)
+        if upper_level not in by_level:
+            raise ValueError(
+                f"quantile p{int(round(level * 100))} has no symmetric "
+                f"partner p{int(round(upper_level * 100))}; weighted "
+                "interval score needs symmetric pairs around p50"
+            )
+        intervals.append((level, column, by_level[upper_level]))
+    if not intervals:
+        raise ValueError(
+            "weighted interval score needs at least one symmetric "
+            "quantile pair around p50"
+        )
+    values = np.column_stack(
+        [
+            pd.to_numeric(predictions[column], errors="coerce").to_numpy(
+                dtype=float
+            )
+            for _, column in pairs
+        ]
+    )
+    if not (np.isfinite(y).all() and np.isfinite(values).all()):
+        raise ValueError("target and predictions must be finite numbers")
+    if np.any(np.diff(values, axis=1) < 0):
+        raise ValueError(
+            "prediction rows cross: a lower quantile exceeds a "
+            "higher one"
+        )
+    median = pd.to_numeric(
+        predictions[by_level[0.5]], errors="coerce"
+    ).to_numpy(dtype=float)
+    total = 0.5 * float(np.mean(np.abs(y - median)))
+    for level, low_column, high_column in intervals:
+        alpha = 2.0 * level
+        lower = pd.to_numeric(
+            predictions[low_column], errors="coerce"
+        ).to_numpy(dtype=float)
+        upper = pd.to_numeric(
+            predictions[high_column], errors="coerce"
+        ).to_numpy(dtype=float)
+        total += (alpha / 2.0) * interval_score(
+            y, lower, upper, 1.0 - alpha
+        )
+    return total / (len(intervals) + 0.5)
+
+
+def quantile_calibration_report(
+    df: pd.DataFrame,
+    predictions: pd.DataFrame,
+    min_rows: int = 100,
+    confidence: float = 0.95,
+) -> pd.DataFrame:
+    """Per-quantile calibration: does each ``pXX`` mean what it says?
+
+    Interval coverage only checks the outer pair together. An
+    interval shifted bodily upward can keep covering 80% of outcomes
+    while its ``p10`` is really a p30 and its ``p90`` is really a
+    p98: too many outcomes land below the optimistic bound and
+    almost none above the promise, which is exactly the asymmetry a
+    delivery promise cares about, and no marginal coverage number
+    shows it. This report checks each quantile on its own: the
+    share of outcomes at or below the predicted ``pXX`` should match
+    ``XX`` percent, with a Wilson score interval around the share
+    and the mean pinball loss at that level alongside.
+
+    ``status`` is ``forecasts_too_low`` when the Wilson interval
+    sits below the nominal level (outcomes exceed the quantile
+    more often than promised, so the forecast is optimistic at that
+    level) and ``forecasts_too_high`` when it sits above it;
+    otherwise ``consistent_with_nominal``. With fewer than
+    ``min_rows`` rows every quantile reports ``insufficient_data``
+    and is never flagged. One caution: rows are the same outcomes
+    judged at several levels, so the flags are correlated, and a
+    single shifted forecast can flag every level at once. That
+    pattern is the diagnosis, not several independent failures.
+    Predictions are matched to ``df`` by index when the indexes
+    agree, and positionally otherwise.
+    """
+    if isinstance(min_rows, bool) or int(min_rows) != min_rows \
+            or min_rows < 1:
+        raise ValueError("min_rows must be a positive integer")
+    if not 0.0 < confidence < 1.0:
+        raise ValueError("confidence must be in (0, 1)")
+    if len(df) == 0:
+        raise ValueError("df must not be empty")
+    if len(predictions) != len(df):
+        raise ValueError("predictions must have one row per df row")
+    if TARGET_COLUMN not in df.columns:
+        raise ValueError(f"df must contain a {TARGET_COLUMN} column")
+    if len(predictions.columns) == 0:
+        raise ValueError("predictions must contain at least one column")
+    pairs = _quantile_columns(predictions)
+
+    if predictions.index.equals(df.index) or (
+        predictions.index.is_unique
+        and df.index.is_unique
+        and set(predictions.index) == set(df.index)
+    ):
+        predictions = predictions.loc[df.index]
+    y = pd.to_numeric(df[TARGET_COLUMN], errors="coerce").to_numpy(
+        dtype=float
+    )
+    if not np.isfinite(y).all():
+        raise ValueError("target must be finite numbers")
+
+    rows = []
+    for level, column in pairs:
+        predicted = pd.to_numeric(
+            predictions[column], errors="coerce"
+        ).to_numpy(dtype=float)
+        if not np.isfinite(predicted).all():
+            raise ValueError("predictions must be finite numbers")
+        n = len(y)
+        at_or_below = int(np.sum(y <= predicted))
+        observed = at_or_below / n
+        ci_low, ci_high = _wilson_interval(at_or_below, n, confidence)
+        if n < min_rows:
+            status = "insufficient_data"
+        elif ci_high < level:
+            status = "forecasts_too_low"
+        elif ci_low > level:
+            status = "forecasts_too_high"
+        else:
+            status = "consistent_with_nominal"
+        rows.append(
+            {
+                "quantile": str(column),
+                "nominal_rate": level,
+                "observed_rate": observed,
+                "calibration_gap": observed - level,
+                "observed_ci_low": ci_low,
+                "observed_ci_high": ci_high,
+                "n": n,
+                "mean_pinball_minutes": pinball_loss(y, predicted, level),
+                "status": status,
+            }
+        )
+    return pd.DataFrame(rows).set_index("quantile")
+
+
 def coverage_width_curve(y_true, intervals) -> pd.DataFrame:
     """Coverage and mean width for intervals at several nominal levels.
 
@@ -566,6 +772,16 @@ def evaluate(df: pd.DataFrame, predictions: pd.DataFrame) -> dict:
             predictions[cols[-1]].to_numpy(dtype=float),
             nominal,
         )
+    # The weighted interval score needs a median and symmetric
+    # pairs. A forecast without them (p25/p75 alone, say) still
+    # gets every metric above; the key is simply absent rather
+    # than approximated from a different claim.
+    try:
+        result["weighted_interval_score_minutes"] = (
+            weighted_interval_score(y, predictions)
+        )
+    except ValueError:
+        pass
     return result
 
 

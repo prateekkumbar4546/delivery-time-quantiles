@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.8.0
+
+- Per-quantile calibration and weighted interval score: interval
+  coverage checks the outer pair together, so an interval whose
+  asymmetry is flipped can cover at close to the nominal rate
+  while its `p90` promise breaks far more often than the label
+  allows, and no marginal number shows which side the misses land
+  on. `quantile_calibration_report` checks each `pXX` on its own:
+  the observed share of outcomes at or below the predicted
+  quantile against its nominal rate, a Wilson score interval,
+  mean pinball loss at that level, and a status flag
+  (`forecasts_too_low`, `forecasts_too_high`,
+  `consistent_with_nominal`, `insufficient_data` under `min_rows`
+  rows, default 100). `dtq evaluate --quantile-calibration`
+  prints it.
+- `weighted_interval_score` is the proper score for a set of
+  quantile forecasts rather than one interval: each symmetric
+  pair around the median contributes its interval score weighted
+  by `alpha / 2`, the median contributes half its absolute error,
+  and the total is divided by `pairs + 0.5`. An unpaired quantile
+  or a crossed row raises instead of being silently dropped or
+  scored; `evaluate` reports it as
+  `weighted_interval_score_minutes` when the predictions carry a
+  `p50` and symmetric pairs, and omits the key otherwise.
+  Measured on synthetic data (benchmarks/quantile_calibration.py,
+  4 seeds, 4,000 train / 1,000 calibration / 3,000 test
+  chronological rows): mirroring the model interval (same median,
+  same width, half-widths swapped) moved coverage from 0.805 to
+  0.783 at identical 16.9-minute mean width, but the observed
+  rate at `p90` fell from 0.903 to 0.850 (15.0% of deliveries
+  past the promise against the 10% allowed) and at `p10` from
+  0.098 to 0.066, and weighted interval score rose from 3.312 to
+  3.413. A constant-quantile forecast had the smallest
+  per-quantile calibration gap of the three (0.016, coverage
+  0.796) and the worst score by far (7.165 against 3.312),
+  because its interval is 35.3 minutes wide for every delivery:
+  calibration without sharpness is not a forecast. Synthetic, not
+  a real network.
+
 ## 0.7.0
 
 - Conditional coverage diagnostics and interval score: conformal

@@ -14,8 +14,10 @@ from delivery_time_quantiles import (
     generate_synthetic,
     interval_score,
     pinball_loss,
+    quantile_calibration_report,
     rolling_coverage,
     segment_coverage_report,
+    weighted_interval_score,
 )
 from delivery_time_quantiles.evaluate import cross_city_split, time_split
 
@@ -436,6 +438,167 @@ class TestConditionalCoverageReport(unittest.TestCase):
             conditional_coverage_report(
                 df, predictions[["p10", "p90"]], by="median"
             )
+
+
+class TestQuantileCalibrationReport(unittest.TestCase):
+    def _frame(self, shift=0.0):
+        # 1,000 outcomes spread evenly over 0 to 100 minutes, with
+        # constant quantile forecasts at the true levels. Shifting
+        # every forecast up by the same amount keeps the p10/p90
+        # interval covering the same share of outcomes while each
+        # quantile stops meaning what it says.
+        outcomes = np.tile(np.arange(0.5, 100.0), 10)
+        df = pd.DataFrame({"delivery_minutes": outcomes})
+        predictions = pd.DataFrame(
+            {
+                "p10": 10.0 + shift,
+                "p50": 50.0 + shift,
+                "p90": 90.0 + shift,
+            },
+            index=df.index,
+        )
+        return df, predictions
+
+    def test_exact_quantiles_are_consistent(self):
+        df, predictions = self._frame()
+        report = quantile_calibration_report(df, predictions)
+        self.assertEqual(list(report.index), ["p10", "p50", "p90"])
+        self.assertEqual(
+            list(report["observed_rate"]), [0.10, 0.50, 0.90]
+        )
+        self.assertTrue(
+            (report["status"] == "consistent_with_nominal").all()
+        )
+        self.assertTrue((report["n"] == 1000).all())
+        self.assertAlmostEqual(
+            report.loc["p50", "mean_pinball_minutes"],
+            pinball_loss(df["delivery_minutes"], predictions["p50"], 0.5),
+        )
+
+    def test_shifted_interval_hides_behind_nominal_coverage(self):
+        df, predictions = self._frame(shift=8.0)
+        # The interval still covers exactly 80% of outcomes...
+        self.assertAlmostEqual(
+            coverage(
+                df["delivery_minutes"],
+                predictions["p10"],
+                predictions["p90"],
+            ),
+            0.80,
+        )
+        # ...but every quantile is really 8 points higher than its
+        # label: the p90 promise is broken for 2% of deliveries,
+        # not the 10% the label allows, and 18% land below p10.
+        report = quantile_calibration_report(df, predictions)
+        self.assertEqual(
+            list(report["observed_rate"]), [0.18, 0.58, 0.98]
+        )
+        self.assertTrue(
+            (report["status"] == "forecasts_too_high").all()
+        )
+
+    def test_forecasts_too_low_and_small_samples(self):
+        df, predictions = self._frame(shift=-8.0)
+        report = quantile_calibration_report(df, predictions)
+        self.assertTrue(
+            (report["status"] == "forecasts_too_low").all()
+        )
+        small = quantile_calibration_report(
+            df.iloc[:50], predictions.iloc[:50]
+        )
+        self.assertTrue((small["status"] == "insufficient_data").all())
+
+    def test_rejects_bad_inputs(self):
+        df, predictions = self._frame()
+        with self.assertRaises(ValueError):
+            quantile_calibration_report(df, predictions, min_rows=0)
+        with self.assertRaises(ValueError):
+            quantile_calibration_report(df, predictions, confidence=1.5)
+        with self.assertRaises(ValueError):
+            quantile_calibration_report(df, predictions.iloc[:5])
+        unnamed = predictions.rename(columns={"p10": "low"})
+        with self.assertRaises(ValueError):
+            quantile_calibration_report(df, unnamed)
+        duplicated = predictions.rename(columns={"p50": "p10"})
+        with self.assertRaises(ValueError):
+            quantile_calibration_report(df, duplicated)
+
+
+class TestWeightedIntervalScore(unittest.TestCase):
+    def test_exact_score(self):
+        # One interval pair (alpha 0.2, weight 0.1) plus the median
+        # (weight 0.5), divided by 1.5. Outcomes 30/50/10 against
+        # p10 20, p50 30, p90 40: interval score is
+        # (20 + 120 + 120) / 3 and median absolute error is
+        # (0 + 20 + 20) / 3.
+        predictions = pd.DataFrame(
+            {"p10": [20.0] * 3, "p50": [30.0] * 3, "p90": [40.0] * 3}
+        )
+        expected = (
+            0.1 * (260.0 / 3) + 0.5 * (40.0 / 3)
+        ) / 1.5
+        self.assertAlmostEqual(
+            weighted_interval_score([30.0, 50.0, 10.0], predictions),
+            expected,
+        )
+
+    def test_inner_interval_and_median_both_count(self):
+        # Same outer interval and median, worse inner interval:
+        # the outer interval score cannot tell these apart, WIS can.
+        y = [30.0] * 100
+        sharp = pd.DataFrame(
+            {
+                "p10": [10.0] * 100, "p25": [25.0] * 100,
+                "p50": [30.0] * 100, "p75": [35.0] * 100,
+                "p90": [50.0] * 100,
+            }
+        )
+        sloppy = sharp.copy()
+        sloppy["p25"] = 12.0
+        sloppy["p75"] = 48.0
+        self.assertLess(
+            weighted_interval_score(y, sharp),
+            weighted_interval_score(y, sloppy),
+        )
+        biased = sharp.copy()
+        biased["p50"] = 34.0
+        self.assertLess(
+            weighted_interval_score(y, sharp),
+            weighted_interval_score(y, biased),
+        )
+
+    def test_evaluate_reports_it_only_when_defined(self):
+        df = pd.DataFrame({"delivery_minutes": [30.0, 50.0, 10.0]})
+        predictions = pd.DataFrame(
+            {"p10": [20.0] * 3, "p50": [30.0] * 3, "p90": [40.0] * 3}
+        )
+        metrics = evaluate(df, predictions)
+        self.assertAlmostEqual(
+            metrics["weighted_interval_score_minutes"],
+            weighted_interval_score(df["delivery_minutes"], predictions),
+        )
+        unpaired = predictions.drop(columns=["p50"])
+        self.assertNotIn(
+            "weighted_interval_score_minutes", evaluate(df, unpaired)
+        )
+
+    def test_rejects_bad_inputs(self):
+        y = [30.0, 40.0]
+        good = pd.DataFrame(
+            {"p10": [20.0] * 2, "p50": [30.0] * 2, "p90": [40.0] * 2}
+        )
+        with self.assertRaises(ValueError):
+            weighted_interval_score([], good.iloc[:0])
+        with self.assertRaises(ValueError):
+            weighted_interval_score(y, good.drop(columns=["p50"]))
+        with self.assertRaises(ValueError):
+            weighted_interval_score(y, good.drop(columns=["p90"]))
+        crossed = good.copy()
+        crossed["p10"] = 99.0
+        with self.assertRaises(ValueError):
+            weighted_interval_score(y, crossed)
+        with self.assertRaises(ValueError):
+            weighted_interval_score([30.0], good)
 
 
 class TestModel(unittest.TestCase):

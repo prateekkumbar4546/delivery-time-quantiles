@@ -43,6 +43,7 @@ Overall:
   interval_coverage: 0.769
   mean_interval_width_minutes: 15.719
   interval_score_minutes: 26.494
+  weighted_interval_score_minutes: 3.637
 Cross-city generalisation (held out city_c):
   mae_minutes: 5.559
   interval_coverage: 0.698
@@ -71,7 +72,7 @@ print(evaluate(test, predictions))
 dtq demo                                   # offline synthetic demo
 dtq train    --csv orders.csv --out model.pkl
 dtq predict  --model model.pkl --csv new_orders.csv --out predictions.csv
-dtq evaluate --model model.pkl --csv labelled.csv --segment-column city --conditional-by width
+dtq evaluate --model model.pkl --csv labelled.csv --segment-column city --conditional-by width --quantile-calibration
 ```
 
 ## Input schema
@@ -204,6 +205,38 @@ and LaDe style parcel CSVs live in `delivery_time_quantiles.data`; see
   so it ranks intervals claiming the same coverage without rewarding
   one that is merely wider or merely sharper. `evaluate` reports it
   as `interval_score_minutes`.
+- `quantile_calibration_report`, per-quantile calibration: the
+  share of outcomes at or below each predicted `pXX` against its
+  nominal rate, with a Wilson score interval, mean pinball loss,
+  and a status flag (`forecasts_too_low` when outcomes exceed the
+  quantile more often than promised, `forecasts_too_high` when
+  they fall below it more often, `insufficient_data` under
+  `min_rows` rows, default 100). Interval coverage checks the
+  outer pair together, so an interval with its asymmetry flipped
+  can cover at close to the nominal rate while its `p90` promise
+  is broken far more often than the label allows; this report is
+  the check that separates the two. `dtq evaluate
+  --quantile-calibration` prints it.
+- `weighted_interval_score`, the proper score for a whole set of
+  quantile forecasts: each symmetric pair around the median
+  contributes its interval score weighted by `alpha / 2`, the
+  median contributes half its absolute error, and the total is
+  divided by `pairs + 0.5`. `evaluate` reports it as
+  `weighted_interval_score_minutes` when the predictions carry a
+  `p50` and symmetric pairs. In the synthetic harness in
+  benchmarks/quantile_calibration.py (4 seeds, 4,000 train /
+  1,000 calibration / 3,000 test chronological rows), mirroring
+  the model interval (same median, same width, half-widths
+  swapped) moved coverage only from 0.805 to 0.783 at identical
+  16.9-minute mean width, but the observed rate at `p90` fell
+  from 0.903 to 0.850, so 15.0% of deliveries broke the `p90`
+  promise against the 10% the label allows, and at `p10` from
+  0.098 to 0.066; weighted interval score rose from 3.312 to
+  3.413. A constant-quantile forecast was the best calibrated of
+  the three (largest per-quantile gap 0.016, coverage 0.796) and
+  still scored 7.165, more than double the model, because
+  calibration bought with a 35.3-minute interval for every
+  delivery is not sharpness. Synthetic, not a real network.
 - `coverage_width_curve`, empirical coverage and mean width for
   intervals at several nominal levels, for plotting the sharpness and
   coverage tradeoff.
@@ -294,7 +327,7 @@ If you use this software, please cite it:
 @software{deliverytimequantiles2026,
   author = {Kumbar, Prateek Kumar},
   title = {delivery-time-quantiles},
-  version = {0.7.0},
+  version = {0.8.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/delivery-time-quantiles}
 }
