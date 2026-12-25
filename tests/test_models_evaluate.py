@@ -14,6 +14,8 @@ from delivery_time_quantiles import (
     generate_synthetic,
     interval_score,
     pinball_loss,
+    pit_histogram_report,
+    pit_values,
     quantile_calibration_report,
     rolling_coverage,
     segment_coverage_report,
@@ -599,6 +601,113 @@ class TestWeightedIntervalScore(unittest.TestCase):
             weighted_interval_score(y, crossed)
         with self.assertRaises(ValueError):
             weighted_interval_score([30.0], good)
+
+
+class TestPitHistogram(unittest.TestCase):
+    def _frame(self, y):
+        return pd.DataFrame({"delivery_minutes": np.asarray(y, dtype=float)})
+
+    def _predictions(self, n, p10=20.0, p50=30.0, p90=40.0):
+        return pd.DataFrame(
+            {"p10": [p10] * n, "p50": [p50] * n, "p90": [p90] * n}
+        )
+
+    def test_pit_values_at_and_between_quantiles(self):
+        predictions = self._predictions(5)
+        pit = pit_values([20.0, 25.0, 30.0, 35.0, 40.0], predictions)
+        np.testing.assert_allclose(pit, [0.1, 0.3, 0.5, 0.7, 0.9])
+
+    def test_pit_values_saturate_in_far_tails(self):
+        predictions = self._predictions(2)
+        pit = pit_values([-100.0, 200.0], predictions)
+        np.testing.assert_allclose(pit, [0.0, 1.0])
+
+    def test_uniform_outcomes_read_as_consistent(self):
+        # Outcomes spread evenly across the claimed distribution:
+        # PIT values are uniform by construction.
+        rng = np.random.default_rng(3)
+        u = rng.uniform(0.0, 1.0, size=4000)
+        # Map u through the p10/p50/p90 sketch: below p10 and above
+        # p90 the linear extension gives the same slope, so y built
+        # from u in [0, 1] with kinks at the quantiles inverts it.
+        y = np.piecewise(
+            u,
+            [u < 0.1, (u >= 0.1) & (u < 0.5), (u >= 0.5) & (u < 0.9), u >= 0.9],
+            [
+                lambda t: 20.0 - (0.1 - t) * 25.0,
+                lambda t: 20.0 + (t - 0.1) * 25.0,
+                lambda t: 30.0 + (t - 0.5) * 25.0,
+                lambda t: 40.0 + (t - 0.9) * 25.0,
+            ],
+        )
+        report = pit_histogram_report(self._frame(y), self._predictions(len(y)))
+        self.assertEqual(report.attrs["diagnosis"], "consistent_with_uniform")
+        self.assertLess(report.attrs["ks_statistic"], 0.03)
+        self.assertAlmostEqual(report.attrs["mean_pit"], 0.5, delta=0.02)
+        self.assertAlmostEqual(
+            float(report["observed_share"].sum()), 1.0, places=9
+        )
+
+    def test_biased_low_forecasts_are_named(self):
+        rng = np.random.default_rng(4)
+        y = rng.normal(38.0, 5.0, size=2000)
+        report = pit_histogram_report(self._frame(y), self._predictions(len(y)))
+        self.assertEqual(report.attrs["diagnosis"], "forecasts_biased_low")
+        self.assertGreater(report.attrs["mean_pit"], 0.65)
+
+    def test_narrow_intervals_read_underdispersed(self):
+        rng = np.random.default_rng(5)
+        y = rng.normal(30.0, 10.0, size=2000)
+        report = pit_histogram_report(
+            self._frame(y), self._predictions(len(y), 28.0, 30.0, 32.0)
+        )
+        self.assertEqual(
+            report.attrs["diagnosis"],
+            "underdispersed_intervals_too_narrow",
+        )
+        self.assertGreater(
+            report.attrs["pit_variance"], report.attrs["uniform_variance"]
+        )
+
+    def test_wide_intervals_read_overdispersed(self):
+        rng = np.random.default_rng(6)
+        y = rng.normal(30.0, 2.0, size=2000)
+        report = pit_histogram_report(
+            self._frame(y), self._predictions(len(y), 5.0, 30.0, 55.0)
+        )
+        self.assertEqual(
+            report.attrs["diagnosis"], "overdispersed_intervals_too_wide"
+        )
+
+    def test_small_sample_is_insufficient_data(self):
+        y = np.linspace(15.0, 45.0, 50)
+        report = pit_histogram_report(self._frame(y), self._predictions(50))
+        self.assertEqual(report.attrs["diagnosis"], "insufficient_data")
+
+    def test_rejects_bad_inputs(self):
+        predictions = self._predictions(3)
+        with self.assertRaises(ValueError):
+            pit_values([], predictions.iloc[:0])
+        with self.assertRaises(ValueError):
+            pit_values([30.0], predictions)
+        with self.assertRaises(ValueError):
+            pit_values([30.0] * 3, predictions.drop(columns=["p10", "p90"]))
+        crossed = predictions.copy()
+        crossed["p10"] = 99.0
+        with self.assertRaises(ValueError):
+            pit_values([30.0] * 3, crossed)
+        with self.assertRaises(ValueError):
+            pit_histogram_report(
+                self._frame([30.0] * 3), predictions, bins=1
+            )
+        with self.assertRaises(ValueError):
+            pit_histogram_report(
+                self._frame([30.0] * 3), predictions, min_rows=0
+            )
+        with self.assertRaises(ValueError):
+            pit_histogram_report(
+                pd.DataFrame({"other": [1.0] * 3}), predictions
+            )
 
 
 class TestModel(unittest.TestCase):

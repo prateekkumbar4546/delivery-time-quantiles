@@ -270,6 +270,166 @@ def quantile_calibration_report(
     return pd.DataFrame(rows).set_index("quantile")
 
 
+def pit_values(y_true, predictions: pd.DataFrame) -> np.ndarray:
+    """Probability integral transform values from quantile forecasts.
+
+    Each row of ``predictions`` claims a distribution through its
+    ``pXX`` columns. The PIT value of an outcome is where it falls
+    in that claimed distribution: 0.5 at the predicted median, 0.9
+    at the predicted ``p90``. If the claimed distributions are
+    honest, PIT values over many rows are uniform on [0, 1]; any
+    other shape names the failure (see ``pit_histogram_report``).
+
+    Between two predicted quantiles the CDF is interpolated
+    linearly, which assumes outcomes spread evenly across that
+    stretch. Outside the outermost quantiles the nearest segment
+    slope is extended and the result clipped to [0, 1], so a far
+    tail outcome saturates instead of extrapolating past the ends.
+    With only ``p10``/``p50``/``p90`` this is a coarse sketch of the
+    claimed distribution, not the distribution itself: treat the
+    shape as a diagnostic, and emit more quantiles for a finer one.
+    Rows must not cross, and at least two quantile columns are
+    needed to interpolate between.
+    """
+    y = np.asarray(y_true, dtype=float)
+    if y.size == 0:
+        raise ValueError("y_true must not be empty")
+    if len(predictions) != y.size:
+        raise ValueError("predictions must have one row per y_true value")
+    pairs = _quantile_columns(predictions)
+    if len(pairs) < 2:
+        raise ValueError("PIT values need at least two quantile columns")
+    levels = np.array([level for level, _ in pairs], dtype=float)
+    values = np.column_stack(
+        [
+            pd.to_numeric(predictions[column], errors="coerce").to_numpy(
+                dtype=float
+            )
+            for _, column in pairs
+        ]
+    )
+    if not (np.isfinite(y).all() and np.isfinite(values).all()):
+        raise ValueError("target and predictions must be finite numbers")
+    if np.any(np.diff(values, axis=1) < 0):
+        raise ValueError(
+            "prediction rows cross: a lower quantile exceeds a "
+            "higher one"
+        )
+    out = np.empty(y.size, dtype=float)
+    for i in range(y.size):
+        row = values[i]
+        if y[i] <= row[0]:
+            span = row[1] - row[0]
+            slope = (levels[1] - levels[0]) / span if span > 0 else 0.0
+            out[i] = levels[0] - (row[0] - y[i]) * slope
+        elif y[i] >= row[-1]:
+            span = row[-1] - row[-2]
+            slope = (levels[-1] - levels[-2]) / span if span > 0 else 0.0
+            out[i] = levels[-1] + (y[i] - row[-1]) * slope
+        else:
+            out[i] = np.interp(y[i], row, levels)
+    return np.clip(out, 0.0, 1.0)
+
+
+def pit_histogram_report(
+    df: pd.DataFrame,
+    predictions: pd.DataFrame,
+    bins: int = 10,
+    min_rows: int = 100,
+) -> pd.DataFrame:
+    """PIT histogram: the shape of a quantile forecast failure.
+
+    Per-quantile calibration checks each ``pXX`` on its own; the
+    PIT histogram checks the whole claimed distribution at once.
+    Honest forecasts give a flat histogram over [0, 1]. The
+    departures have standard readings: mass piled at both ends
+    (a U shape) means the intervals are too narrow, mass piled in
+    the middle (a hump) means they are too wide, and mass rising
+    toward one end means the forecasts are biased that way. A
+    forecast can pass marginal coverage and still fail here, for
+    example a biased median inside a wide enough interval.
+
+    Returns one row per equal-width bin with the observed share,
+    the uniform share it should match, and a Wilson interval; the
+    frame attributes carry ``ks_statistic`` (largest gap between
+    the empirical PIT CDF and the uniform CDF), ``mean_pit``
+    (0.5 when unbiased), ``pit_variance`` against the uniform
+    ``1/12``, and a ``diagnosis`` label: ``consistent_with_uniform``
+    when no bin Wilson interval excludes the uniform share,
+    otherwise ``underdispersed_intervals_too_narrow``,
+    ``overdispersed_intervals_too_wide``, ``forecasts_biased_low``
+    or ``forecasts_biased_high`` by which pattern dominates, or
+    ``insufficient_data`` under ``min_rows`` rows. The label is a
+    reading of the shape, not a formal test; with correlated rows
+    (one city, one storm) the bins move together.
+    Predictions are matched to ``df`` by index when the indexes
+    agree, and positionally otherwise.
+    """
+    if isinstance(bins, bool) or int(bins) != bins or bins < 2:
+        raise ValueError("bins must be an integer of at least 2")
+    if isinstance(min_rows, bool) or int(min_rows) != min_rows \
+            or min_rows < 1:
+        raise ValueError("min_rows must be a positive integer")
+    if len(df) == 0:
+        raise ValueError("df must not be empty")
+    if len(predictions) != len(df):
+        raise ValueError("predictions must have one row per df row")
+    if TARGET_COLUMN not in df.columns:
+        raise ValueError(f"df must contain a {TARGET_COLUMN} column")
+    if predictions.index.equals(df.index) or (
+        predictions.index.is_unique
+        and df.index.is_unique
+        and set(predictions.index) == set(df.index)
+    ):
+        predictions = predictions.loc[df.index]
+    y = pd.to_numeric(df[TARGET_COLUMN], errors="coerce").to_numpy(
+        dtype=float
+    )
+    pit = pit_values(y, predictions)
+    n = len(pit)
+    counts, edges = np.histogram(pit, bins=bins, range=(0.0, 1.0))
+    uniform_share = 1.0 / bins
+    rows = []
+    for b in range(bins):
+        ci_low, ci_high = _wilson_interval(int(counts[b]), n, 0.95)
+        rows.append(
+            {
+                "bin_low": float(edges[b]),
+                "bin_high": float(edges[b + 1]),
+                "count": int(counts[b]),
+                "observed_share": counts[b] / n,
+                "uniform_share": uniform_share,
+                "share_ci_low": ci_low,
+                "share_ci_high": ci_high,
+                "n": n,
+            }
+        )
+    report = pd.DataFrame(rows)
+    ordered = np.sort(pit)
+    ecdf = np.arange(1, n + 1) / n
+    ks = float(np.max(np.maximum(np.abs(ecdf - ordered),
+                                 np.abs(ordered - (ecdf - 1.0 / n)))))
+    mean_pit = float(np.mean(pit))
+    variance = float(np.var(pit))
+    if n < min_rows:
+        diagnosis = "insufficient_data"
+    elif abs(mean_pit - 0.5) >= 0.05:
+        diagnosis = ("forecasts_biased_low" if mean_pit > 0.5
+                     else "forecasts_biased_high")
+    elif variance > (1.0 / 12.0) * 1.15:
+        diagnosis = "underdispersed_intervals_too_narrow"
+    elif variance < (1.0 / 12.0) * 0.75:
+        diagnosis = "overdispersed_intervals_too_wide"
+    else:
+        diagnosis = "consistent_with_uniform"
+    report.attrs["ks_statistic"] = ks
+    report.attrs["mean_pit"] = mean_pit
+    report.attrs["pit_variance"] = variance
+    report.attrs["uniform_variance"] = 1.0 / 12.0
+    report.attrs["diagnosis"] = diagnosis
+    return report
+
+
 def coverage_width_curve(y_true, intervals) -> pd.DataFrame:
     """Coverage and mean width for intervals at several nominal levels.
 

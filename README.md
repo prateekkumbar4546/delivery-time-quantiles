@@ -237,6 +237,30 @@ and LaDe style parcel CSVs live in `delivery_time_quantiles.data`; see
   still scored 7.165, more than double the model, because
   calibration bought with a 35.3-minute interval for every
   delivery is not sharpness. Synthetic, not a real network.
+- `pit_histogram_report`, the PIT histogram of the whole claimed
+  distribution: each outcome is placed in the distribution its row
+  claimed (0.5 at the predicted median, 0.9 at the predicted
+  `p90`, linear interpolation between quantiles), and honest
+  forecasts give a flat histogram over [0, 1]. The shape names
+  the failure: mass at both ends means intervals too narrow, a
+  hump in the middle means too wide, mass rising to one end means
+  biased forecasts. The report carries bin shares with Wilson
+  intervals plus `ks_statistic`, `mean_pit`, `pit_variance`
+  against the uniform 1/12, and an effect-size `diagnosis` label
+  in its attributes. `dtq evaluate --pit-histogram` prints it.
+  In the synthetic harness in benchmarks/pit_histogram.py (4
+  seeds, 4,000 train / 1,000 calibration / 3,000 test
+  chronological rows), the model read `consistent_with_uniform`
+  on every seed (coverage 0.805, KS 0.077, mean PIT 0.486),
+  while shifting every quantile down 8 minutes read
+  `forecasts_biased_low` (mean PIT 0.830, KS 0.469), halving the
+  half-widths read `underdispersed_intervals_too_narrow` (PIT
+  variance 0.146 against the uniform 0.083), and doubling them
+  read `overdispersed_intervals_too_wide` (variance 0.026) even
+  though coverage rose to 0.974, which marginal coverage alone
+  reads as better than nominal. With only `p10`/`p50`/`p90` the
+  interpolation is coarse, so the shape is a diagnostic, not a
+  formal uniformity test. Synthetic, not a real network.
 - `coverage_width_curve`, empirical coverage and mean width for
   intervals at several nominal levels, for plotting the sharpness and
   coverage tradeoff.
@@ -327,7 +351,7 @@ If you use this software, please cite it:
 @software{deliverytimequantiles2026,
   author = {Kumbar, Prateek Kumar},
   title = {delivery-time-quantiles},
-  version = {0.8.0},
+  version = {0.9.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/delivery-time-quantiles}
 }

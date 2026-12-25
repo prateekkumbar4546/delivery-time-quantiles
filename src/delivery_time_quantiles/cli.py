@@ -15,6 +15,7 @@ from .evaluate import (
     cross_city_split,
     evaluate,
     evaluate_by_segment,
+    pit_histogram_report,
     quantile_calibration_report,
     segment_coverage_report,
     time_split,
@@ -96,6 +97,16 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
               "each predicted quantile):")
         report = quantile_calibration_report(df, predictions)
         print(report.round(3).to_string())
+    if args.pit_histogram:
+        print("PIT histogram (observed share per bin against the "
+              "uniform share):")
+        report = pit_histogram_report(df, predictions)
+        print(report.round(3).to_string(index=False))
+        print(f"  ks_statistic: {report.attrs['ks_statistic']:.3f}")
+        print(f"  mean_pit: {report.attrs['mean_pit']:.3f}")
+        print(f"  pit_variance: {report.attrs['pit_variance']:.3f} "
+              f"(uniform {report.attrs['uniform_variance']:.3f})")
+        print(f"  diagnosis: {report.attrs['diagnosis']}")
     if args.conditional_by:
         print(
             f"Coverage by predicted {args.conditional_by} bin "
@@ -165,6 +176,12 @@ def main(argv: list[str] | None = None) -> int:
              "share of outcomes at or below each predicted pXX "
              "against its nominal rate, with a Wilson interval "
              "and status flag",
+    )
+    evaluate_cmd.add_argument(
+        "--pit-histogram", action="store_true",
+        help="also print the PIT histogram of the claimed "
+             "distribution: bin shares against uniform, KS "
+             "statistic, mean PIT, variance and shape diagnosis",
     )
     evaluate_cmd.add_argument(
         "--segment-column", default=None,

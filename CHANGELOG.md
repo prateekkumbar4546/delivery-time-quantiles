@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.9.0
+
+- PIT histogram diagnostics: per-quantile calibration checks each
+  `pXX` on its own, but a forecast claims a whole distribution,
+  and the shape of its failure is information no single quantile
+  carries. `pit_values` places each outcome in the distribution
+  its row claimed (0.5 at the predicted median, 0.9 at the
+  predicted `p90`, linear interpolation between quantiles, tail
+  slope extended and clipped outside the outermost pair), and
+  `pit_histogram_report` bins those values against the uniform
+  histogram honest forecasts produce, with Wilson intervals per
+  bin and `ks_statistic`, `mean_pit`, `pit_variance` against the
+  uniform 1/12, and an effect-size `diagnosis` in the frame
+  attributes (`consistent_with_uniform`,
+  `underdispersed_intervals_too_narrow`,
+  `overdispersed_intervals_too_wide`, `forecasts_biased_low`,
+  `forecasts_biased_high`, `insufficient_data`). The diagnosis
+  uses effect-size thresholds rather than bin significance
+  alone, because with thousands of rows and three predicted
+  quantiles, interpolation alone bends the histogram enough to
+  reject uniformity for a sound forecast. `dtq evaluate
+  --pit-histogram` prints it. Measured on synthetic data
+  (benchmarks/pit_histogram.py, 4 seeds, 4,000 train / 1,000
+  calibration / 3,000 test chronological rows): the model read
+  `consistent_with_uniform` on all 4 seeds (coverage 0.805, KS
+  0.077, mean PIT 0.486, PIT variance 0.078), an 8-minute
+  downward shift of every quantile read `forecasts_biased_low`
+  on all 4 (mean PIT 0.830, KS 0.469, coverage 0.524), halved
+  half-widths read `underdispersed_intervals_too_narrow` on all
+  4 (variance 0.146, coverage 0.494), and doubled half-widths
+  read `overdispersed_intervals_too_wide` on all 4 (variance
+  0.026) while coverage rose to 0.974, which marginal coverage
+  alone reads as better than nominal. Synthetic, not a real
+  network.
+
 ## 0.8.0
 
 - Per-quantile calibration and weighted interval score: interval
