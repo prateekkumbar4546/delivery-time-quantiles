@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.11.0
+
+- Tail exceedance report: coverage and per-quantile calibration
+  count breaches, so a `p90` promise broken on 10% of deliveries
+  reads the same whether those deliveries land 2 minutes or 40
+  minutes past the promise. `tail_exceedance_report` prices the
+  breaches of the two outermost predicted quantiles: breach rate
+  against its nominal rate (0.10 for `p90`, 0.10 for `p10`) with a
+  Wilson score interval and a status flag
+  (`breaches_more_often_than_nominal`,
+  `breaches_less_often_than_nominal`, `consistent_with_nominal`,
+  or `insufficient_data` under 100 rows), the excess distribution
+  among breaches only (mean, median, 90th percentile, and maximum
+  minutes past the bound, zero when nothing breaches), and
+  `expected_excess_minutes`, the total excess spread over every
+  delivery, which is the breach rate times the conditional mean
+  excess and stays comparable between forecasts whose breach
+  rates differ. The status judges frequency only: what severity
+  is acceptable is an operations decision, not a calibration
+  claim, and a calibrated `p90` with a large mean excess is an
+  honest promise about a genuinely heavy tail. `dtq evaluate
+  --tail-exceedance` prints it. Measured on synthetic data
+  (benchmarks/tail_exceedance.py, 4 seeds, 4,000 train / 1,000
+  calibration / 3,000 test chronological rows): the model broke
+  its `p90` on 9.7% of deliveries by a mean of 5.7 minutes
+  (expected excess 0.55 minutes per delivery), a
+  constant-quantile forecast broke its `p90` at nearly the same
+  rate, 9.4%, but by a mean of 13.9 minutes (expected excess
+  1.32), and shifting every quantile down 8 minutes broke `p90`
+  on 47.5% of deliveries at a similar conditional mean excess of
+  5.4 minutes (expected excess 2.55). Synthetic, not a real
+  network.
+
 ## 0.10.0
 
 - Paired score comparison: two mean scores on one test set always

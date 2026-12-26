@@ -283,6 +283,30 @@ and LaDe style parcel CSVs live in `delivery_time_quantiles.data`; see
   minutes: a statistically clear win can be too small to matter,
   so read the difference against the mean scores, not just the
   verdict. Synthetic, not a real network.
+- `tail_exceedance_report`, how badly the outer quantiles break,
+  not just how often: for each of the two outermost predicted
+  quantiles, the breach rate against its nominal rate (0.10 for
+  `p90`, 0.10 for `p10`) with a Wilson score interval and a status
+  flag, plus the excess distribution among breaches only (mean,
+  median, 90th percentile, and maximum minutes past the bound) and
+  `expected_excess_minutes`, the total excess spread over every
+  delivery so forecasts with different breach rates stay
+  comparable. Coverage counts a breach 2 minutes past the `p90`
+  promise the same as one 40 minutes past it; this report separates
+  the two. The status flag judges frequency only, because what
+  severity is acceptable is an operations decision, not a
+  calibration claim. `dtq evaluate --tail-exceedance` prints it. In
+  the synthetic harness in benchmarks/tail_exceedance.py (4 seeds,
+  4,000 train / 1,000 calibration / 3,000 test chronological rows),
+  the model broke its `p90` on 9.7% of deliveries by a mean of
+  5.7 minutes (expected excess 0.55 minutes per delivery), while a
+  constant-quantile forecast broke its `p90` at nearly the same
+  rate, 9.4%, but by a mean of 13.9 minutes (expected excess 1.32),
+  because its breaches land on the hardest deliveries. Shifting
+  every quantile down 8 minutes broke `p90` on 47.5% of deliveries
+  at a similar conditional mean excess of 5.4 minutes, which the
+  expected excess of 2.55 minutes per delivery is what exposes.
+  Synthetic, not a real network.
 - `coverage_width_curve`, empirical coverage and mean width for
   intervals at several nominal levels, for plotting the sharpness and
   coverage tradeoff.
@@ -380,7 +404,7 @@ If you use this software, please cite it:
 @software{deliverytimequantiles2026,
   author = {Kumbar, Prateek Kumar},
   title = {delivery-time-quantiles},
-  version = {0.10.0},
+  version = {0.11.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/delivery-time-quantiles}
 }

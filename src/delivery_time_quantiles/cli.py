@@ -18,6 +18,7 @@ from .evaluate import (
     pit_histogram_report,
     quantile_calibration_report,
     segment_coverage_report,
+    tail_exceedance_report,
     time_split,
 )
 from .models import QuantileDeliveryModel
@@ -107,6 +108,11 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         print(f"  pit_variance: {report.attrs['pit_variance']:.3f} "
               f"(uniform {report.attrs['uniform_variance']:.3f})")
         print(f"  diagnosis: {report.attrs['diagnosis']}")
+    if args.tail_exceedance:
+        print("Tail exceedance (breach rate and excess minutes past "
+              "each outer quantile):")
+        report = tail_exceedance_report(df, predictions)
+        print(report.round(3).to_string())
     if args.conditional_by:
         print(
             f"Coverage by predicted {args.conditional_by} bin "
@@ -182,6 +188,12 @@ def main(argv: list[str] | None = None) -> int:
         help="also print the PIT histogram of the claimed "
              "distribution: bin shares against uniform, KS "
              "statistic, mean PIT, variance and shape diagnosis",
+    )
+    evaluate_cmd.add_argument(
+        "--tail-exceedance", action="store_true",
+        help="also print tail exceedance: how often outcomes break "
+             "each outer quantile against its nominal breach rate, "
+             "and by how many minutes when they do",
     )
     evaluate_cmd.add_argument(
         "--segment-column", default=None,

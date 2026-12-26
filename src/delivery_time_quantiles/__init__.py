@@ -20,6 +20,7 @@ from .evaluate import (
     quantile_calibration_report,
     rolling_coverage,
     segment_coverage_report,
+    tail_exceedance_report,
     weighted_interval_score,
 )
 from .features import FeatureBuilder, haversine_km
@@ -27,7 +28,7 @@ from .models import QuantileDeliveryModel
 from .schema import validate
 from .synthetic import generate_synthetic
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 __all__ = [
     "FeatureBuilder",
     "constant_quantile_predictions",
@@ -47,6 +48,7 @@ __all__ = [
     "quantile_calibration_report",
     "rolling_coverage",
     "segment_coverage_report",
+    "tail_exceedance_report",
     "run_benchmark",
     "run_calibration_curve",
     "summarise",

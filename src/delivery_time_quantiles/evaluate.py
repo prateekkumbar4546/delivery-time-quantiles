@@ -649,6 +649,144 @@ def pit_histogram_report(
     return report
 
 
+def tail_exceedance_report(
+    df: pd.DataFrame,
+    predictions: pd.DataFrame,
+    min_rows: int = 100,
+    confidence: float = 0.95,
+) -> pd.DataFrame:
+    """How badly the outer quantiles break, not just how often.
+
+    Coverage and per-quantile calibration count breaches: a ``p90``
+    promise broken on 10% of deliveries reads the same whether those
+    deliveries land 2 minutes or 40 minutes past the promise, and
+    customers remember the second kind. This report prices the
+    breaches of the two outermost predicted quantiles. For the upper
+    quantile (the delivery promise) a breach is an outcome above it
+    and the excess is how many minutes late against the promise;
+    for the lower quantile a breach is an outcome below it and the
+    excess is how many minutes early against the optimistic bound.
+    Each row reports the breach rate against its nominal rate (0.10
+    for ``p90``, 0.10 for ``p10``) with a Wilson score interval, and
+    the excess distribution among breaches only: mean, median, 90th
+    percentile, and maximum. ``expected_excess_minutes`` spreads the
+    total excess over every row, breaches or not, so it reads as
+    the average minutes past the bound per delivery and stays
+    comparable between forecasts whose breach rates differ; it is
+    the breach rate times the conditional mean excess. A forecast
+    with no breaches reports zero excesses rather than missing
+    values, because no breach is a measurement, not missing data.
+
+    ``status`` is ``breaches_more_often_than_nominal`` or
+    ``breaches_less_often_than_nominal`` only when the Wilson
+    interval for the breach rate excludes the nominal rate,
+    otherwise ``consistent_with_nominal``; under ``min_rows`` rows
+    it is ``insufficient_data``. The status judges frequency only:
+    severity has no nominal target here, because what excess is
+    acceptable is an operations decision, not a calibration claim.
+    Read the two together. A calibrated ``p90`` with a large mean
+    excess is an honest promise about a genuinely heavy tail, and
+    the fix is a wider promise or a better tail model, not
+    recalibration. Predictions are matched to ``df`` by index when
+    the indexes agree, and positionally otherwise. Rows must not
+    cross.
+    """
+    if isinstance(min_rows, bool) or int(min_rows) != min_rows \
+            or min_rows < 1:
+        raise ValueError("min_rows must be a positive integer")
+    if not 0.0 < confidence < 1.0:
+        raise ValueError("confidence must be in (0, 1)")
+    if len(df) == 0:
+        raise ValueError("df must not be empty")
+    if len(predictions) != len(df):
+        raise ValueError("predictions must have one row per df row")
+    if TARGET_COLUMN not in df.columns:
+        raise ValueError(f"df must contain a {TARGET_COLUMN} column")
+    pairs = _quantile_columns(predictions)
+    if len(pairs) < 2:
+        raise ValueError(
+            "tail exceedance needs at least two quantile columns"
+        )
+    if predictions.index.equals(df.index) or (
+        predictions.index.is_unique
+        and df.index.is_unique
+        and set(predictions.index) == set(df.index)
+    ):
+        predictions = predictions.loc[df.index]
+    y = pd.to_numeric(df[TARGET_COLUMN], errors="coerce").to_numpy(
+        dtype=float
+    )
+    values = np.column_stack(
+        [
+            pd.to_numeric(predictions[column], errors="coerce").to_numpy(
+                dtype=float
+            )
+            for _, column in pairs
+        ]
+    )
+    if not (np.isfinite(y).all() and np.isfinite(values).all()):
+        raise ValueError("target and predictions must be finite numbers")
+    if np.any(np.diff(values, axis=1) < 0):
+        raise ValueError(
+            "prediction rows cross: a lower quantile exceeds a "
+            "higher one"
+        )
+    n = len(y)
+    rows = []
+    for tail, (level, column), bound in (
+        ("lower", pairs[0], values[:, 0]),
+        ("upper", pairs[-1], values[:, -1]),
+    ):
+        if tail == "lower":
+            nominal_rate = level
+            excess = np.maximum(bound - y, 0.0)
+        else:
+            nominal_rate = 1.0 - level
+            excess = np.maximum(y - bound, 0.0)
+        breaches = excess[excess > 0.0]
+        breach_count = int(breaches.size)
+        breach_rate = breach_count / n
+        ci_low, ci_high = _wilson_interval(
+            breach_count, n, confidence
+        )
+        if n < min_rows:
+            status = "insufficient_data"
+        elif ci_low > nominal_rate:
+            status = "breaches_more_often_than_nominal"
+        elif ci_high < nominal_rate:
+            status = "breaches_less_often_than_nominal"
+        else:
+            status = "consistent_with_nominal"
+        rows.append(
+            {
+                "tail": tail,
+                "quantile": str(column),
+                "nominal_breach_rate": float(nominal_rate),
+                "breach_rate": breach_rate,
+                "breach_rate_ci_low": ci_low,
+                "breach_rate_ci_high": ci_high,
+                "breach_count": breach_count,
+                "n": n,
+                "mean_excess_minutes": (
+                    float(np.mean(breaches)) if breach_count else 0.0
+                ),
+                "median_excess_minutes": (
+                    float(np.median(breaches)) if breach_count else 0.0
+                ),
+                "p90_excess_minutes": (
+                    float(np.quantile(breaches, 0.9))
+                    if breach_count else 0.0
+                ),
+                "max_excess_minutes": (
+                    float(np.max(breaches)) if breach_count else 0.0
+                ),
+                "expected_excess_minutes": float(np.mean(excess)),
+                "status": status,
+            }
+        )
+    return pd.DataFrame(rows).set_index("tail")
+
+
 def coverage_width_curve(y_true, intervals) -> pd.DataFrame:
     """Coverage and mean width for intervals at several nominal levels.
 

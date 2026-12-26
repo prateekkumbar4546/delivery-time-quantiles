@@ -20,6 +20,7 @@ from delivery_time_quantiles import (
     quantile_calibration_report,
     rolling_coverage,
     segment_coverage_report,
+    tail_exceedance_report,
     weighted_interval_score,
 )
 from delivery_time_quantiles.evaluate import cross_city_split, time_split
@@ -837,6 +838,162 @@ class TestPitHistogram(unittest.TestCase):
             pit_histogram_report(
                 pd.DataFrame({"other": [1.0] * 3}), predictions
             )
+
+
+class TestTailExceedanceReport(unittest.TestCase):
+    def _frame(self, y):
+        return pd.DataFrame(
+            {"delivery_minutes": np.asarray(y, dtype=float)}
+        )
+
+    def _predictions(self, n, p10=20.0, p50=30.0, p90=40.0):
+        return pd.DataFrame(
+            {"p10": [p10] * n, "p50": [p50] * n, "p90": [p90] * n}
+        )
+
+    def test_hand_computed_breach_rate_and_excess(self):
+        # 200 rows: 20 land 10 minutes below p10, 160 inside, 10 land
+        # 2 minutes above p90 and 10 land 20 minutes above it. Both
+        # tails breach at exactly the nominal 10 percent.
+        y = [10.0] * 20 + [30.0] * 160 + [42.0] * 10 + [60.0] * 10
+        report = tail_exceedance_report(
+            self._frame(y), self._predictions(200)
+        )
+        upper = report.loc["upper"]
+        self.assertEqual(upper["quantile"], "p90")
+        self.assertAlmostEqual(upper["nominal_breach_rate"], 0.10)
+        self.assertAlmostEqual(upper["breach_rate"], 0.10)
+        self.assertEqual(upper["breach_count"], 20)
+        self.assertEqual(upper["n"], 200)
+        self.assertAlmostEqual(upper["mean_excess_minutes"], 11.0)
+        self.assertAlmostEqual(upper["median_excess_minutes"], 11.0)
+        self.assertAlmostEqual(upper["p90_excess_minutes"], 20.0)
+        self.assertAlmostEqual(upper["max_excess_minutes"], 20.0)
+        self.assertAlmostEqual(upper["expected_excess_minutes"], 1.1)
+        self.assertEqual(upper["status"], "consistent_with_nominal")
+        lower = report.loc["lower"]
+        self.assertEqual(lower["quantile"], "p10")
+        self.assertAlmostEqual(lower["breach_rate"], 0.10)
+        self.assertAlmostEqual(lower["mean_excess_minutes"], 10.0)
+        self.assertAlmostEqual(lower["expected_excess_minutes"], 1.0)
+        self.assertEqual(lower["status"], "consistent_with_nominal")
+
+    def test_expected_excess_is_rate_times_conditional_mean(self):
+        rng = np.random.default_rng(11)
+        y = rng.normal(34.0, 9.0, size=2000)
+        report = tail_exceedance_report(
+            self._frame(y), self._predictions(2000)
+        )
+        for _, row in report.iterrows():
+            self.assertAlmostEqual(
+                row["expected_excess_minutes"],
+                row["breach_rate"] * row["mean_excess_minutes"],
+            )
+            self.assertLessEqual(
+                row["breach_rate_ci_low"], row["breach_rate"]
+            )
+            self.assertGreaterEqual(
+                row["breach_rate_ci_high"], row["breach_rate"]
+            )
+
+    def test_same_breach_rate_different_severity_is_separated(self):
+        # Both forecasts break p90 on exactly 10 percent of rows, so
+        # coverage and calibration read them as identical. One misses
+        # by 2 minutes, the other by 40; the excess columns must not.
+        mild = [30.0] * 180 + [42.0] * 20
+        severe = [30.0] * 180 + [80.0] * 20
+        mild_report = tail_exceedance_report(
+            self._frame(mild), self._predictions(200)
+        ).loc["upper"]
+        severe_report = tail_exceedance_report(
+            self._frame(severe), self._predictions(200)
+        ).loc["upper"]
+        self.assertEqual(
+            mild_report["breach_rate"], severe_report["breach_rate"]
+        )
+        self.assertAlmostEqual(mild_report["mean_excess_minutes"], 2.0)
+        self.assertAlmostEqual(severe_report["mean_excess_minutes"], 40.0)
+        self.assertAlmostEqual(
+            severe_report["expected_excess_minutes"],
+            20 * mild_report["expected_excess_minutes"],
+        )
+
+    def test_breach_frequency_statuses_and_zero_breaches(self):
+        # Every outcome above p90: the upper tail breaches far more
+        # often than nominal and the lower tail never breaches, which
+        # reports zero excesses rather than missing values.
+        report = tail_exceedance_report(
+            self._frame([50.0] * 200), self._predictions(200)
+        )
+        self.assertEqual(
+            report.loc["upper", "status"],
+            "breaches_more_often_than_nominal",
+        )
+        self.assertAlmostEqual(report.loc["upper", "breach_rate"], 1.0)
+        self.assertAlmostEqual(
+            report.loc["upper", "mean_excess_minutes"], 10.0
+        )
+        self.assertEqual(
+            report.loc["lower", "status"],
+            "breaches_less_often_than_nominal",
+        )
+        self.assertEqual(report.loc["lower", "breach_count"], 0)
+        self.assertEqual(report.loc["lower", "mean_excess_minutes"], 0.0)
+        self.assertEqual(
+            report.loc["lower", "expected_excess_minutes"], 0.0
+        )
+
+    def test_small_sample_is_insufficient_data(self):
+        report = tail_exceedance_report(
+            self._frame([50.0] * 50), self._predictions(50)
+        )
+        self.assertTrue(
+            (report["status"] == "insufficient_data").all()
+        )
+
+    def test_index_alignment(self):
+        # Predictions shuffled by row but carrying the frame index
+        # must be matched by index, not position.
+        frame = self._frame([30.0, 90.0])
+        predictions = pd.DataFrame(
+            {"p10": [20.0, 20.0], "p50": [30.0, 30.0],
+             "p90": [40.0, 100.0]}
+        ).iloc[::-1]
+        report = tail_exceedance_report(frame, predictions, min_rows=1)
+        self.assertEqual(report.loc["upper", "breach_count"], 0)
+
+    def test_rejects_bad_inputs(self):
+        predictions = self._predictions(3)
+        frame = self._frame([30.0] * 3)
+        with self.assertRaises(ValueError):
+            tail_exceedance_report(frame, predictions, min_rows=0)
+        with self.assertRaises(ValueError):
+            tail_exceedance_report(frame, predictions, confidence=1.0)
+        with self.assertRaises(ValueError):
+            tail_exceedance_report(
+                self._frame([]), predictions.iloc[:0]
+            )
+        with self.assertRaises(ValueError):
+            tail_exceedance_report(
+                pd.DataFrame({"other": [1.0] * 3}), predictions
+            )
+        with self.assertRaises(ValueError):
+            tail_exceedance_report(frame, predictions.iloc[:2])
+        with self.assertRaises(ValueError):
+            tail_exceedance_report(
+                frame, predictions.drop(columns=["p10", "p90"])
+            )
+        crossed = predictions.copy()
+        crossed["p10"] = 99.0
+        with self.assertRaises(ValueError):
+            tail_exceedance_report(frame, crossed)
+        with self.assertRaises(ValueError):
+            tail_exceedance_report(
+                self._frame([30.0, float("nan"), 30.0]), predictions
+            )
+        renamed = predictions.rename(columns={"p90": "upper"})
+        with self.assertRaises(ValueError):
+            tail_exceedance_report(frame, renamed)
 
 
 class TestModel(unittest.TestCase):
