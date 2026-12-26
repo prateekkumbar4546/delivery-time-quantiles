@@ -308,6 +308,13 @@ and LaDe style parcel CSVs live in `delivery_time_quantiles.data`; see
   deliveries slower than promised; a sustained flag is the prompt to
   recalibrate on recent local data with `model.calibrate_on`, or to
   fold outcomes in continuously with `model.adapt_online`.
+  Run the [coverage monitoring example](examples/coverage_monitoring.py)
+  after the quickstart install:
+
+  ```bash
+  .venv/bin/python examples/coverage_monitoring.py
+  ```
+
 - `conditional_coverage_report`, coverage conditional on predicted
   difficulty: labelled rows split into equal-count bins by predicted
   interval width (`by="width"`, the model's own difficulty estimate)
