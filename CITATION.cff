@@ -5,6 +5,7 @@ type: software
 authors:
   - family-names: Kumbar
     given-names: Prateek Kumar
+    orcid: "https://orcid.org/0009-0004-3194-6672"
 abstract: "Calibrated quantile forecasts for last-mile delivery time, with honest evaluation of whether prediction intervals contain the truth as often as they claim."
 version: 0.11.0
 repository-code: "https://github.com/prateekkumbar4546/delivery-time-quantiles"
